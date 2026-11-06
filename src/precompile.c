@@ -95,162 +95,145 @@ static void write_srctext(ios_t *f, jl_array_t *udeps, int64_t srctextpos) JL_CA
     write_int32(f, 0); // mark the end of the source text
 }
 
+// Wait until no other task is running. Only the first thread can wait for that.
+JL_DLLEXPORT void jl_wait_for_other_tasks(void)
+{
+    jl_task_t *ct = jl_current_task;
+    if (jl_atomic_load_relaxed(&ct->tid) != 0)
+        jl_error("waiting for the other tasks needs to run on the first thread");
+    jl_task_wait_empty();
+}
+
 // Wait until no other task is running and run the pending finalizers, then disable finalizers
 // on this thread
 static void jl_wait_for_tasks_and_finalizers(jl_task_t *ct) JL_CANSAFEPOINT
 {
-    jl_task_wait_empty(); // wait for most work to finish (except possibly finalizers)
+    jl_wait_for_other_tasks(); // wait for most work to finish (except possibly finalizers)
     jl_gc_collect(JL_GC_FULL);
     jl_gc_collect(JL_GC_INCREMENTAL); // sweep finalizers
     jl_gc_enable_finalizers(ct, 0); // now disable finalizers, as they could schedule more work or make other unexpected changes to reachability
     jl_task_wait_empty(); // then make sure we are the only thread alive that could be running user code past here
 }
 
-// Collect and infer the code to store in the image (see `jl_collect_and_infer_code`), and the
-// CodeInstances of foreign interpreters to add to a package image in `ext_foreign_cis`
-static jl_value_t *jl_collect_image_code(jl_array_t *worklist, jl_array_t *module_init_order,
-                                         jl_array_t *ext_foreign_cis, int trim, int compile_all) JL_CANSAFEPOINT
+// The modules of `worklist` with an `__init__`, in order
+JL_DLLEXPORT jl_array_t *jl_image_init_order(jl_array_t *worklist)
 {
-    size_t world = jl_atomic_load_acquire(&jl_world_counter);
-    if (worklist) {
-        jl_array_t *newmodules = jl_precompile_suppressed() ? (jl_array_t*)jl_an_empty_vec_any : worklist;
-        return jl_collect_and_infer_code(0, 1, world, NULL, newmodules, 0, module_init_order, ext_foreign_cis);
-    }
-    jl_array_t *mod_array = jl_get_loaded_modules();
-    JL_GC_PUSH1(&mod_array);
-    jl_value_t *code = jl_collect_and_infer_code(trim, 0, world, mod_array, NULL, compile_all,
-                                                 module_init_order, ext_foreign_cis);
-    JL_GC_POP();
-    return code;
-}
-
-// the files to write an image and its native code to (each NULL if not wanted)
-typedef struct {
-    const char *ji;        // the serialized image (otherwise it goes in the native code)
-    const char *o;         // native code as an object file
-    const char *bc;        // ... as bitcode
-    const char *unopt_bc;  // ... as unoptimized bitcode
-    const char *s;         // ... as assembly
-} jl_output_files_t;
-
-// Write the image in `s` and its native code to `files` (or drop it with `no_native`), and for a
-// package image the source text of its dependencies
-static void jl_emit_compiler_output(const jl_output_files_t *files, ios_t *s, void *native_code,
-                                    uint32_t checksum, bool_t emit_split, bool_t no_native, int comp,
-                                    int incremental, jl_array_t *udeps, int64_t srctextpos) JL_CANSAFEPOINT
-{
-    const char *outputji = files->ji;
-    ios_t f;
-
-    if (outputji) {
-        if (ios_file(&f, outputji, 1, 1, 1, 1) == NULL)
-            jl_errorf("cannot open system image file \"%s\" for writing", outputji);
-        // It would be a waste to allocate a huge buffer only to write it all
-        // immediately to the file.
-        ios_bufmode(&f, bm_none);
-        ios_write(&f, (const char *)s->buf, (size_t)s->size);
-        ios_close(s);
-        free(s);
-        ios_bufmode(&f, bm_block);
-    }
-
-    if (native_code && no_native) {
-        // the .ji was written standalone, so no native image is needed
-        jl_free_native(native_code);
-        jl_postoutput_hook();
-    }
-    else if (native_code) {
-        const char *unpack_func =
-            emit_split ? (comp ? "jl_image_unpack_split_zstd" : "jl_image_unpack_split") :
-                         (comp ? "jl_image_unpack_zstd" : "jl_image_unpack_uncomp");
-
-        // jl_dump_native will close and free s when appropriate
-        // this is a horrible abstraction, but
-        // this helps reduce live memory significantly
-        jl_dump_native(native_code, files->bc, files->unopt_bc, files->o, files->s,
-                       outputji ? NULL : s, checksum, unpack_func, NULL);
-        jl_postoutput_hook();
-    }
-
-    if (outputji) {
-        if (incremental) {
-            write_srctext(&f, udeps, srctextpos);
-        }
-        ios_close(&f);
-    }
-}
-
-JL_DLLEXPORT void jl_write_compiler_output(void)
-{
-    if (!jl_generating_output()) {
-        return;
-    }
-
-    jl_task_t *ct = jl_current_task;
-    // the process exits next, so wait for all other work to finish
-    jl_wait_for_tasks_and_finalizers(ct);
-
-    jl_array_t *worklist = jl_module_init_order;
-    if (!worklist) {
-        jl_printf(JL_STDERR, "WARNING: --output requested, but no modules defined during run\n");
-        jl_gc_enable_finalizers(ct, 1);
-        return;
-    }
-
-    jl_array_t *udeps = NULL, *init_order = NULL, *ext_foreign_cis = NULL, *mod_array = NULL;
-    jl_value_t *code = NULL;
-    JL_GC_PUSH6(&worklist, &udeps, &init_order, &ext_foreign_cis, &mod_array, &code);
-    // the modules with an `__init__`, in order
-    init_order = jl_alloc_vec_any(0);
-    int i, l = jl_array_nrows(worklist);
+    jl_array_t *init_order = jl_alloc_vec_any(0);
+    JL_GC_PUSH1(&init_order);
+    size_t i, l = jl_array_nrows(worklist);
     for (i = 0; i < l; i++) {
         jl_value_t *m = jl_array_ptr_ref(worklist, i);
         jl_value_t *f = jl_get_global((jl_module_t*)m, jl_symbol("__init__"));
-        if (f) {
+        if (f)
             jl_array_ptr_1d_push(init_order, m);
-        }
     }
+    JL_GC_POP();
+    return init_order;
+}
 
-    void *native_code = NULL;
-    bool_t emit_native = jl_options.outputo || jl_options.outputbc || jl_options.outputunoptbc || jl_options.outputasm;
-    bool_t emit_split = jl_options.outputji && emit_native;
-    int comp = jl_options.compress_sysimage;
+// set once an image is written, so that none is written at exit
+static int image_written = 0;
 
-    jl_array_t *image_worklist = jl_options.incremental ? worklist : NULL;
-    // a package image always stores the code collected for it, a system image only with native code
-    if (image_worklist || emit_native) {
-        ext_foreign_cis = jl_alloc_vec_any(0);
-        code = jl_collect_image_code(image_worklist, init_order, ext_foreign_cis, jl_options.trim,
-                                     jl_options.compile_enabled == JL_OPTIONS_COMPILE_ALL);
-    }
-    if (emit_native)
-        native_code = jl_create_native((jl_array_t*)jl_svecref(code, 0), jl_options.incremental);
+// the function that writes the image at exit (see `Compiler.write_compiler_output`)
+jl_value_t *jl_write_compiler_output_func JL_GLOBALLY_ROOTED = NULL;
 
+JL_DLLEXPORT void jl_set_write_compiler_output_func(jl_value_t *f)
+{
+    jl_write_compiler_output_func = (jl_value_t*)f;
+}
+
+// The modules defined for the image to write
+JL_DLLEXPORT jl_array_t *jl_image_worklist(void)
+{
+    if (!jl_generating_output())
+        jl_error("no image is written without an `--output-*` option");
+    if (!jl_module_init_order)
+        jl_error("no modules were defined to write an image for");
+    return jl_module_init_order;
+}
+
+static jl_svec_t *jl_check_image_code(jl_value_t *code) JL_CANSAFEPOINT
+{
+    JL_TYPECHK(jl_check_image_code, simplevector, code);
+    if (jl_svec_len(code) != 4)
+        jl_error("expected the inferred code of an image");
+    return (jl_svec_t*)code;
+}
+
+JL_DLLEXPORT void *jl_generate_native(jl_value_t *code)
+{
+    jl_svec_t *image_code = jl_check_image_code(code);
+    return jl_create_native((jl_array_t*)jl_svecref(image_code, 0), jl_options.incremental,
+                            jl_svecref(image_code, 3) == jl_true);
+}
+
+// the serialized heap of an image, until it is written
+typedef struct {
+    ios_t *s;
+    uint32_t checksum;
+    int64_t srctextpos;
+    int split;
+    int no_native;
+    int compress;
+} jl_serialized_heap_t;
+
+// Serialize the heap of the image for the modules defined so far, from its collected and inferred
+// `code` (see `Compiler.collect_and_infer_image_code`, or `nothing` to save the method caches of a
+// system image without native code as they are) and its native code (NULL if none). Returns
+// svec(heap, udeps): the heap to pass to `jl_write_image`, and for a package image its
+// dependencies.
+JL_DLLEXPORT jl_value_t *jl_serialize_heap(jl_value_t *code, void *native_code, int split,
+                                           int strip_ir, int strip_metadata, int compress)
+{
+    jl_array_t *worklist = jl_image_worklist();
+    jl_svec_t *image_code = code == jl_nothing ? NULL : jl_check_image_code(code);
+    if (!image_code && (jl_options.incremental || native_code))
+        jl_error("a package image, or an image with native code, needs its inferred code");
+    if (split && !native_code)
+        jl_error("a split image needs native code");
+    if (compress && !split)
+        jl_error("only a split image can be compressed");
+    int trim = image_code && jl_svecref(image_code, 3) == jl_true;
+    // without trimming, codegen keeps the roots of its code in method roots unless `--strip-ir`
+    if (native_code && strip_ir && !trim && !jl_options.strip_ir)
+        jl_error("stripping the IR of an image with native code needs `--strip-ir`");
+    jl_value_t *ext_foreign_cis = image_code ? jl_svecref(image_code, 2) : jl_nothing;
+    if (ext_foreign_cis != jl_nothing)
+        JL_TYPECHK(jl_serialize_heap, array_any, ext_foreign_cis);
     jl_image_options_t opts;
-    opts.trim = jl_options.trim;
-    opts.strip_ir = jl_options.strip_ir;
-    opts.strip_metadata = jl_options.strip_metadata;
-    opts.emit_split = emit_split;
+    opts.trim = trim;
+    opts.strip_ir = strip_ir;
+    opts.strip_metadata = strip_metadata;
+    opts.emit_split = split;
     // a split package image without code gets no shared library, and its .ji is left
     // uncompressed so that it can be mapped like any other .ji
-    opts.no_native = native_code && emit_split && image_worklist && jl_native_code_is_empty(native_code);
-    opts.compress = opts.no_native ? 0 : comp;
+    opts.no_native = native_code && split && jl_options.incremental &&
+                     jl_native_code_is_empty(native_code);
+    opts.compress = opts.no_native ? 0 : compress;
     opts.cpu_target = jl_options.cpu_target;
 
+    jl_array_t *image_worklist = jl_options.incremental ? worklist : NULL;
+    jl_task_t *ct = jl_current_task;
+    jl_array_t *mod_array = NULL, *init_order = NULL, *udeps = NULL;
+    jl_value_t *result = NULL;
+    JL_GC_PUSH4(&mod_array, &init_order, &udeps, &result);
     int64_t srctextpos = 0, checksumpos = 0;
-    ios_t *s = jl_prepare_system_image(image_worklist, &opts, &mod_array, &udeps, &srctextpos, &checksumpos);
-    uint32_t checksum =
-        jl_create_system_image(native_code, code, image_worklist, &opts, s, checksumpos, mod_array,
-                               init_order, ext_foreign_cis);
-
-    jl_output_files_t files;
-    files.ji = jl_options.outputji;
-    files.o = jl_options.outputo;
-    files.bc = jl_options.outputbc;
-    files.unopt_bc = jl_options.outputunoptbc;
-    files.s = jl_options.outputasm;
-    jl_emit_compiler_output(&files, s, native_code, checksum, emit_split, opts.no_native,
-                            opts.compress, jl_options.incremental, udeps, srctextpos);
+    uint32_t checksum = 0;
+    ios_t *s = NULL;
+    jl_wait_for_tasks_and_finalizers(ct);
+    JL_TRY {
+        init_order = jl_image_init_order(worklist);
+        s = jl_prepare_system_image(image_worklist, &opts, &mod_array, &udeps, &srctextpos,
+                                    &checksumpos);
+        checksum = jl_create_system_image(native_code, (jl_value_t*)image_code, image_worklist,
+                                          &opts, s, checksumpos, mod_array, init_order,
+                                          ext_foreign_cis == jl_nothing ? NULL : (jl_array_t*)ext_foreign_cis);
+    }
+    JL_CATCH {
+        jl_gc_enable_finalizers(ct, 1);
+        jl_rethrow();
+    }
+    jl_gc_enable_finalizers(ct, 1);
 
     for (size_t i = 0; i < jl_current_modules.size; i += 2) {
         if (jl_current_modules.table[i + 1] != HT_NOTFOUND) {
@@ -259,8 +242,87 @@ JL_DLLEXPORT void jl_write_compiler_output(void)
             jl_printf(JL_STDERR, "\n  ** incremental compilation may be broken for this module **\n\n");
         }
     }
+
+    jl_serialized_heap_t *heap = (jl_serialized_heap_t*)malloc_s(sizeof(jl_serialized_heap_t));
+    heap->s = s;
+    heap->checksum = checksum;
+    heap->srctextpos = srctextpos;
+    heap->split = split;
+    heap->no_native = opts.no_native;
+    heap->compress = opts.compress;
+    result = jl_box_voidpointer(heap);
+    result = (jl_value_t*)jl_svec2(result, udeps ? (jl_value_t*)udeps : jl_nothing);
     JL_GC_POP();
-    jl_gc_enable_finalizers(ct, 1);
+    return result;
+}
+
+// Write the serialized `heap` (with the dependencies `udeps` of a package image) to `ji` and the
+// native code to the other files (each NULL if not wanted), or drop the native code of a split
+// package image without any. This consumes both.
+JL_DLLEXPORT void jl_write_image(void *heap, jl_value_t *udeps, void *native_code,
+                                 const char *ji, const char *o, const char *bc,
+                                 const char *unopt_bc, const char *asm_)
+{
+    jl_serialized_heap_t h = *(jl_serialized_heap_t*)heap;
+    if (native_code ? !(o || bc || unopt_bc || asm_) : (o || bc || unopt_bc || asm_))
+        jl_error("native output files need native code, and native code needs one");
+    if (h.split ? !ji : (ji != NULL) == (native_code != NULL))
+        jl_error("a split image needs a `ji` file, and an image without native code needs one");
+    free(heap);
+    ios_t f;
+    if (ji) {
+        if (ios_file(&f, ji, 1, 1, 1, 1) == NULL)
+            jl_errorf("cannot open system image file \"%s\" for writing", ji);
+        // It would be a waste to allocate a huge buffer only to write it all
+        // immediately to the file.
+        ios_bufmode(&f, bm_none);
+        ios_write(&f, (const char *)h.s->buf, (size_t)h.s->size);
+        ios_close(h.s);
+        free(h.s);
+        ios_bufmode(&f, bm_block);
+    }
+
+    if (native_code && h.no_native) {
+        // the .ji was written standalone, so no native image is needed
+        jl_free_native(native_code);
+        jl_postoutput_hook();
+    }
+    else if (native_code) {
+        const char *unpack_func =
+            h.split ? (h.compress ? "jl_image_unpack_split_zstd" : "jl_image_unpack_split") :
+                      (h.compress ? "jl_image_unpack_zstd" : "jl_image_unpack_uncomp");
+
+        // jl_dump_native will close and free s when appropriate
+        // this is a horrible abstraction, but
+        // this helps reduce live memory significantly
+        jl_dump_native(native_code, bc, unopt_bc, o, asm_, ji ? NULL : h.s, h.checksum,
+                       unpack_func, NULL);
+        jl_postoutput_hook();
+    }
+
+    if (ji) {
+        if (jl_options.incremental)
+            write_srctext(&f, udeps == jl_nothing ? NULL : (jl_array_t*)udeps, h.srctextpos);
+        ios_close(&f);
+    }
+    image_written = 1;
+}
+
+// Write the image requested by the `--output-*` options, unless one was written already, with the
+// driver that the compiler registered (see `Compiler.write_compiler_output`)
+JL_DLLEXPORT void jl_write_compiler_output(void)
+{
+    if (!jl_generating_output() || image_written) {
+        return;
+    }
+    if (!jl_module_init_order) {
+        jl_printf(JL_STDERR, "WARNING: --output requested, but no modules defined during run\n");
+        return;
+    }
+    if (!jl_write_compiler_output_func)
+        jl_error("no compiler is available to write the image");
+    jl_value_t *f = jl_write_compiler_output_func;
+    jl_apply(&f, 1);
 }
 
 #ifdef __cplusplus

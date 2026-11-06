@@ -2503,10 +2503,6 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         end
     end
 
-    if trim_mode != TRIM_NO && trim_mode != TRIM_UNSAFE
-        verify_typeinf_trim(codeinfos, trim_mode == TRIM_UNSAFE_WARN)
-    end
-
     # Build the ordered list of CodeInstances to store in the image's method
     # caches. This is kept as its own array (rather than being recovered from
     # `codeinfos` by the caller) so the set and ordering of cached entries can be
@@ -2571,9 +2567,6 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
 
     return Core.svec(codeinfos, cis)
 end
-
-const _verify_trim_world_age = RefValue{UInt}(typemax(UInt))
-verify_typeinf_trim(codeinfos::Vector{Any}, onlywarn::Bool) = Core._call_in_world(_verify_trim_world_age[], verify_typeinf_trim, Base.stderr, codeinfos, onlywarn)
 
 function _return_type_opaque_closure(@nospecialize(oc::Core.OpaqueClosure), t::DataType)
     ocargt, ocrt = typeof(oc).parameters

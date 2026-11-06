@@ -173,7 +173,7 @@ static void get_tags(jl_value_t **tags[NUM_TAGS])
 #define INSERT_TAG(sym) tags[i++] = (jl_value_t**)&(sym)
     INSERT_TAG(jl_method_table);
     INSERT_TAG(jl_typeinf_func);
-    INSERT_TAG(jl_collect_and_infer_func);
+    INSERT_TAG(jl_write_compiler_output_func);
     INSERT_TAG(jl_libdl_dlopen_func);
     // n.b. must update NUM_TAGS when you add something here
 #undef INSERT_TAG
@@ -356,7 +356,7 @@ JL_DLLEXPORT int jl_codeinst_coverage_compatible(jl_code_instance_t *ci) JL_NOTS
 static htable_t fptr_to_id;
 
 void *native_functions;   // opaque jl_native_code_desc_t blob used for fetching data from LLVM
-static jl_value_t *image_code; // svec(codeinfos, ci_order) collected for the image (see jl_collect_and_infer_code), or NULL to save the method caches as they are
+static jl_value_t *image_code; // svec(codeinfos, ci_order) collected for the image (see `Compiler.collect_and_infer_image_code`), or NULL to save the method caches as they are
 static jl_image_options_t image_options; // of the image being serialized
 
 // table of struct field addresses to rewrite during saving
@@ -3842,9 +3842,9 @@ ios_t *jl_prepare_system_image(jl_array_t *worklist, const jl_image_options_t *o
 
 // Serialize an image to the stream `f` of `jl_prepare_system_image`, with the native code in
 // `native_data` (or none, if NULL) and the code collected for it in `code` (svec(codeinfos,
-// ci_order), see `jl_collect_and_infer_code`, or NULL to save the method caches as they are),
-// which also adds the CodeInstances of foreign interpreters in `ext_foreign_cis` to a package
-// image. Runs no Julia code.
+// ci_order), see `Compiler.collect_and_infer_image_code`, or NULL to save the method caches as
+// they are), which also adds the CodeInstances of foreign interpreters in `ext_foreign_cis` to a
+// package image. Runs no Julia code.
 uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t *worklist,
                                              const jl_image_options_t *opts, ios_t *f,
                                              int64_t checksumpos, jl_array_t *mod_array,

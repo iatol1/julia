@@ -499,20 +499,20 @@ static void record_method_roots(egal_set &method_roots, jl_method_instance_t *mi
     JL_UNLOCK(&m->writelock);
 }
 
-static void aot_optimize_roots(jl_codegen_output_t &out, egal_set &method_roots) JL_CANSAFEPOINT
+static void aot_optimize_roots(jl_codegen_output_t &out, egal_set &method_roots, int trim) JL_CANSAFEPOINT
 {
     for (size_t i = 0; i < jl_array_dim0(out.temporary_roots); i++) {
         jl_value_t *val = jl_array_ptr_ref(out.temporary_roots, i);
         auto ref = out.global_targets.find((void*)val);
         if (ref == out.global_targets.end())
             continue;
-        auto get_global_root = [val, &method_roots]() JL_CANSAFEPOINT {
+        auto get_global_root = [val, &method_roots, trim]() JL_CANSAFEPOINT {
             if (jl_is_globally_rooted(val))
                 return val;
             // `--trim` / `--strip-ir` drop all method roots in the serializer
             // under the assumption that they root only objects for compressed
             // IR so any roots for codegen must be stored separately
-            if (!(jl_options.trim || jl_options.strip_ir)) {
+            if (!(trim || jl_options.strip_ir)) {
                 jl_value_t *mval = method_roots.get(val);
                 if (mval)
                     return mval;
@@ -645,13 +645,23 @@ static bool canPartition(const Function &F)
            !F.hasFnAttribute(Attribute::InlineHint);
 }
 
-// this builds the object file portion of the sysimage files for fast startup
+// Options for generating the native code of an image: whether it is trimmed
+struct jl_aot_params_t {
+    int trim;
+};
+
+static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod,
+                             const jl_cgparams_t *cgparams, int external_linkage,
+                             const jl_aot_params_t &params) JL_CANSAFEPOINT;
+
+// this builds the object file portion of the sysimage files for fast startup, from the
+// interleaved CodeInstance/CodeInfo work list `codeinfos`, for a trimmed image with `trim`
 // `external_linkage` create linkages between pkgimages.
 extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage)
+void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage, int trim)
 {
     uint64_t start = jl_typeinf_timing_begin();
-    auto data = (jl_native_code_desc_t *)jl_emit_native(codeinfos, NULL, NULL, external_linkage ? 1 : 0);
+    auto data = (jl_native_code_desc_t *)aot_emit_native(codeinfos, NULL, NULL, external_linkage ? 1 : 0, {trim});
 
     // move everything inside, now that we've merged everything
     // (before adding the exported headers)
@@ -883,7 +893,7 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
 
 static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *codeinfos,
                                       const jl_cgparams_t *cgparams,
-                                      int external_linkage) JL_CANSAFEPOINT
+                                      int external_linkage, const jl_aot_params_t &params) JL_CANSAFEPOINT
 {
     jl_cgparams_t target_cgparams = *cgparams;
     target_cgparams.sanitize_memory = jl_options.target_sanitize_memory;
@@ -946,7 +956,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     aot_link_output(out);
     // including generating cfunction thunks
     generate_cfunc_thunks(out);
-    aot_optimize_roots(out, method_roots);
+    aot_optimize_roots(out, method_roots, params.trim);
     out.temporary_roots = nullptr;
     out.temporary_roots_set.clear();
     ci_infos.clear();
@@ -1003,6 +1013,13 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
 extern "C" JL_DLLEXPORT_CODEGEN
 void *jl_emit_native_impl(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int external_linkage)
 {
+    return aot_emit_native(codeinfos, llvmmod, cgparams, external_linkage, {jl_options.trim});
+}
+
+static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod,
+                             const jl_cgparams_t *cgparams, int external_linkage,
+                             const jl_aot_params_t &params) JL_CANSAFEPOINT
+{
     JL_TIMING(NATIVE_AOT, NATIVE_Create);
     ++CreateNativeCalls;
     CreateNativeMax.updateMax(jl_array_nrows(codeinfos));
@@ -1023,7 +1040,7 @@ void *jl_emit_native_impl(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvm
 
     data->TSM_ref->withModuleDo([&](Module &M) JL_CANSAFEPOINT {
         data->out = std::make_unique<jl_codegen_output_t>(M);
-        jl_emit_native_to_output(data, codeinfos, cgparams, external_linkage);
+        jl_emit_native_to_output(data, codeinfos, cgparams, external_linkage, params);
     });
 
     return (void *)data;
