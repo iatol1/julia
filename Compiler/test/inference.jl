@@ -5301,6 +5301,23 @@ end
     end
     x
 end == [Int]
+# ... also when the `||` chain is nested in a `&&` chain
+@test Base.infer_return_type((Union{Int,Nothing},)) do x
+    (x === nothing || x < 0) && return 0
+    x
+end == Int
+@test Base.infer_return_type((Vector{Union{Int,Nothing}},)) do xs
+    for x in xs
+        (x === nothing || x < 0) && continue
+        return x
+    end
+    return 0
+end == Int
+# ... and when the `&&` chain is nested in a `||` chain
+@test Base.infer_return_type((Union{Int,Nothing},)) do x
+    (x !== nothing && x >= 0) || return 0
+    x
+end == Int
 
 # issue #29100
 let f() = Val(fieldnames(Complex{Int}))

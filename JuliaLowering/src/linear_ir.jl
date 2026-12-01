@@ -410,7 +410,31 @@ function compile_condition_term(ctx, ex)
     return cond
 end
 
+is_bool_value(ex, b::Bool) = head(ex) === :value && ex.value === b
+
+# The kind and terms of a `&&` or `||` chain, including one which desugaring
+# expanded to a value, eg `a || b` to `[:if a true b]`
+function short_circuit_terms(ex)
+    k = head(ex)
+    if k === :&& || k === :||
+        return k, children(ex)
+    elseif k === :if && numchildren(ex) == 3
+        if is_bool_value(ex[3], false)
+            return :&&, SyntaxList(ex[1], ex[2])
+        elseif is_bool_value(ex[2], true)
+            return :||, SyntaxList(ex[1], ex[3])
+        end
+    end
+    return nothing, nothing
+end
+
 # flisp: emit-cond
+# Emit code which falls through when `ex` is true and jumps to `false_label`
+# when it is false. Return `false` if the fallthrough is unreachable.
+#
+# A chain nested in a chain of the other kind also compiles to jumps rather than
+# to a `Bool` value, which lets inference narrow the types of variables tested
+# in it, eg in `(x === nothing || f(x)) && return`.
 function compile_conditional(ctx, ex, false_label)
     if head(ex) == :block && numchildren(ex) >= 1
         for i in 1:numchildren(ex)-1
@@ -420,33 +444,36 @@ function compile_conditional(ctx, ex, false_label)
     else
         test = ex
     end
-    k = head(test)
-    if k == :||
+    k, terms = short_circuit_terms(test)
+    if k === :||
         true_label = make_label(ctx, test)
-        for (i,e) in enumerate(children(test))
-            c = compile_condition_term(ctx, e)
-            isnothing(c) && break
-            if i < numchildren(test)
+        reachable = false
+        for (i,e) in enumerate(terms)
+            if i < length(terms)
                 next_term_label = make_label(ctx, test)
                 # Jump over short circuit
-                emit(ctx, @ast ctx e [:gotoifnot c next_term_label])
-                # Short circuit to true
-                emit(ctx, @ast ctx e [:goto true_label])
+                if compile_conditional(ctx, e, next_term_label)
+                    # Short circuit to true
+                    emit(ctx, @ast ctx e [:goto true_label])
+                    reachable = true
+                end
                 emit(ctx, next_term_label)
             else
-                emit(ctx, @ast ctx e [:gotoifnot c false_label])
+                reachable |= compile_conditional(ctx, e, false_label)
             end
         end
         emit(ctx, true_label)
-    elseif k == :&&
-        for e in children(test)
-            c = compile_condition_term(ctx, e)
-            isnothing(c) && break
-            emit(ctx, @ast ctx e [:gotoifnot c false_label])
+        return reachable
+    elseif k === :&&
+        for e in terms
+            compile_conditional(ctx, e, false_label) || return false
         end
+        return true
     else
         c = compile_condition_term(ctx, test)
-        isnothing(c) || emit(ctx, @ast ctx test [:gotoifnot c false_label])
+        isnothing(c) && return false
+        emit(ctx, @ast ctx test [:gotoifnot c false_label])
+        return true
     end
 end
 

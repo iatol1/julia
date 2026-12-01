@@ -474,6 +474,89 @@ end
 
 end
 
+@testset "(AI) nested `&&` and `||` chains" begin
+    # A chain nested in a chain of the other kind compiles to jumps. Results and
+    # evaluation order must be the flisp lowering's.
+    for body in [
+        "(t(:a, a) || t(:b, b)) && t(:c, c)",
+        "(t(:a, a) && t(:b, b)) || t(:c, c)",
+        "t(:a, a) && (t(:b, b) || t(:c, c)) && :d",
+        "t(:a, a) || (t(:b, b) && t(:c, c)) || :d",
+        "if (t(:a, a) || t(:b, b)) && t(:c, c); 1; else; 2; end",
+        "if (t(:a, a) && t(:b, b)) || t(:c, c); 1; else; 2; end",
+        "if t(:a, a) || (t(:b, b) && t(:c, c)); 1; else; 2; end",
+        "if t(:a, a) || (t(:b, b) && return :r) || t(:c, c); 1; else; 2; end",
+        "while (t(:a, a) || t(:b, b)) && t(:c, c); a = b = c = false; end",
+        "(t(:a, a) || t(:b, b)) && return :r; :fallthrough",
+        "(t(:a, a) && t(:b, b)) || return :r; :fallthrough",
+        "(t(:a, a) && return :r) || t(:b, b)",
+        "(t(:a, a) || return :r) && t(:b, b)",
+    ]
+        src = """
+        function (log, a, b, c)
+            t(name, v) = (push!(log, name); v)
+            $body
+        end
+        """
+        f_jl = JuliaLowering.include_string(test_mod, src)
+        f_fl = fl_eval(test_mod, src)
+        call(f, args...) = (log = Symbol[]; (Base.invokelatest(f, log, args...), log))
+        for a in (true, false), b in (true, false), c in (true, false)
+            @test call(f_jl, a, b, c) == call(f_fl, a, b, c)
+        end
+    end
+
+    # The tests of a nested chain narrow types after the chain
+    JuliaLowering.include_string(test_mod, """
+    begin
+        nested_or_guard(x::Union{Nothing,Int}) = ((x === nothing || x < 0) && return 0; x)
+        nested_and_guard(x::Union{Nothing,Int}) = ((x !== nothing && x >= 0) || return 0; x)
+    end
+    """)
+    @test Base.infer_return_type(test_mod.nested_or_guard, (Union{Nothing,Int},)) === Int
+    @test Base.infer_return_type(test_mod.nested_and_guard, (Union{Nothing,Int},)) === Int
+
+    # An assignment in a nested chain may be skipped, so closures capturing the
+    # variable after the chain must share it
+    src = """
+    function (current, xs)
+        cbs = []
+        i = 0
+        while (i += 1) <= length(xs) && (isnothing(xs[i]) || (current = xs[i]) > 0)
+            push!(cbs, () -> current)
+        end
+        map(f -> f(), cbs)
+    end
+    """
+    @test Base.invokelatest(JuliaLowering.include_string(test_mod, src), 10, Any[nothing, 2, 3]) ==
+        Base.invokelatest(fl_eval(test_mod, src), 10, Any[nothing, 2, 3]) == [3, 3, 3]
+    # ... including an assignment in the first term, which reruns in a loop
+    src = """
+    function (io)
+        cbs = []
+        local ch
+        while ((ch = read(io, Char)) == '_' || isletter(ch)) && isascii(ch)
+            push!(cbs, () -> ch)
+        end
+        map(f -> f(), cbs)
+    end
+    """
+    @test Base.invokelatest(JuliaLowering.include_string(test_mod, src), IOBuffer("_a!")) ==
+        Base.invokelatest(fl_eval(test_mod, src), IOBuffer("_a!")) == ['!', '!']
+
+    # Every term of a nested chain is still required to be a `Bool`
+    @test_throws TypeError JuliaLowering.include_string(test_mod, "(false || 1) && true")
+    @test_throws TypeError JuliaLowering.include_string(test_mod, "(true && 1) || true")
+
+    # Degenerate arities of a nested chain
+    @test jl_eval(test_mod, Expr(:&&, Expr(:||), true); edition=JL_NEW_EDITION) == false
+    @test jl_eval(test_mod, Expr(:||, Expr(:&&), false); edition=JL_NEW_EDITION) == true
+    @test jl_eval(test_mod, Expr(:if, Expr(:&&, Expr(:||, false), true), 1, 2); edition=JL_NEW_EDITION) == 2
+    # A 1-arg chain wrapping a chain of the outer kind, eg from `Base.Cartesian.@nall 1`
+    @test jl_eval(test_mod, Expr(:if, Expr(:||, Expr(:&&, Expr(:||, false, true)), false), 1, 2); edition=JL_NEW_EDITION) == 1
+    @test jl_eval(test_mod, Expr(:||, Expr(:&&, Expr(:||, false, false)), false, true); edition=JL_NEW_EDITION) == true
+end
+
 @testset "(AI) diverging (`return`) condition terms" begin
     # A `&&`/`||` chain used directly as an `if`/`elseif` test may contain a
     # `return` as a (flattened) operand, eg PSSFSS's `a && b && return true` used as

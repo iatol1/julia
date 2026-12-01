@@ -102,6 +102,48 @@ end
 12  (return core.nothing)
 
 ########################################
+# Nested `||` chain in a `&&` condition compiles directly to branches
+begin
+   local a, b, c, d
+   if (a || b) && c
+       d
+   end
+end
+#---------------------
+1   (newvar slot₁/a)
+2   (newvar slot₂/b)
+3   (newvar slot₃/c)
+4   (newvar slot₄/d)
+5   slot₁/a
+6   (gotoifnot %₅ label₈)
+7   (goto label₁₀)
+8   slot₂/b
+9   (gotoifnot %₈ label₁₄)
+10  slot₃/c
+11  (gotoifnot %₁₀ label₁₄)
+12  slot₄/d
+13  (return %₁₂)
+14  (return core.nothing)
+
+########################################
+# Nested `&&` chain in a `||` value compiles directly to branches
+begin
+   local a, b, c
+   (a && b) || c
+end
+#---------------------
+1   (newvar slot₁/a)
+2   (newvar slot₂/b)
+3   (newvar slot₃/c)
+4   slot₁/a
+5   (gotoifnot %₄ label₉)
+6   slot₂/b
+7   (gotoifnot %₆ label₉)
+8   (return true)
+9   slot₃/c
+10  (return %₉)
+
+########################################
 # symbolic goto forward jump
 begin
     a
