@@ -697,6 +697,14 @@ function prevpow(a::T, x::Real) where T <: Real
     # See comment in nextpow() for a == special case.
     a == 2 && isa(x, Integer) && return _prevpow2(x)
     a <= 1 && throw(DomainError(a, "`a` must be greater than 1."))
+    # Avoid rounding the exponent up to a power that overflows.
+    if a isa BitInteger && (x isa Union{BitInteger, IEEEFloat} ||
+                            x isa Rational && numerator(x) isa BitInteger) && isfinite(x)
+        x > typemax(a) &&
+            throw(DomainError(x, "argument is beyond the range of type of the base"))
+        limit = floor(T, x)
+        return a > limit ? one(a) : _prevpow(a, limit)
+    end
     n = floor(Integer,log(a, x))
     # round-off error of log can go either direction, so need some checks
     p = a^n
@@ -711,6 +719,16 @@ function prevpow(a::T, x::Real) where T <: Real
     end
     p <= x && return p
     return a^(n-1)
+end
+
+# Given 1 < a <= x, find the largest even power of a that fits in x.
+# The answer is either that power or the next odd power.
+function _prevpow(a::T, x::T) where T <: BitInteger
+    aa, overflow = mul_with_overflow(a, a)
+    (overflow || aa > x) && return a
+    p = _prevpow(aa, x)
+    q, overflow = mul_with_overflow(a, p)
+    return ifelse(overflow | (q > x), p, q)
 end
 
 ## ndigits (number of digits) in base 10 ##

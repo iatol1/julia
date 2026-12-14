@@ -423,6 +423,19 @@ end
     @test_throws DomainError prevpow(0, 3)
     @test_throws DomainError prevpow(3, 0)
 
+    # The estimate can wrap to a negative value, zero, or a positive value.
+    @test prevpow(Int64(8), typemax(Int64) - 1) === Int64(8)^20
+    @test prevpow(UInt64(2)^32, typemax(UInt64)) === UInt64(2)^32
+    let a = UInt128(2)^64 + 1
+        @test prevpow(a, typemax(UInt128)) === a
+    end
+    @test prevpow(Int64(8), prevfloat(2.0^63)) === Int64(8)^20
+    @test prevpow(UInt16(4), floatmax(Float16)) === UInt16(4)^7
+    @test prevpow(Int64(8), typemax(Int64)//1) === Int64(8)^20
+    @test prevpow(UInt8(5), 251//2) === UInt8(125)
+    @test prevpow(UInt8(5), 249//2) === UInt8(25)
+    @test_throws DomainError prevpow(Int8(3), 255//2)
+
     # "argument is beyond the range of type of the base"
     @test_throws DomainError prevpow(Int8(3), 243)
     @test_throws DomainError nextpow(Int8(3), 243)
