@@ -51,6 +51,10 @@ Compiler.get_inference_cache(interp::EscapeAnalyzer) = interp.inf_cache
 Compiler.cache_owner(interp::EscapeAnalyzer) = interp.token
 Compiler.get_escape_cache(::EscapeAnalyzer) = GetEscapeCache()
 
+# Keep the field queries visible to code_escapes so it can inspect the facts
+# before SROA consumes them. The regular compiler exercises forwarding in irpasses.
+Compiler.ea_forward_field_queries(ir::IRCode, ::Compiler.InliningState{EscapeAnalyzer}) = ir
+
 function Compiler.ipo_dataflow_analysis!(interp::EscapeAnalyzer, opt::OptimizationState,
                                          ir::IRCode, caller::InferenceResult)
     # run EA on all frames that have been optimized
@@ -379,6 +383,6 @@ function code_escapes(ir::IRCode, nargs::Int;
 end
 
 # in order to run a whole analysis from ground zero (e.g. for benchmarking, etc.)
-__clear_cache!() = empty!(GLOBAL_EA_CODE_CACHE)
+__clear_cache!() = (global GLOBAL_EA_CACHE_TOKEN = EscapeAnalyzerCacheToken())
 
 end # module EAUtils

@@ -494,6 +494,18 @@ let # nested mutable fields handled by EA-backed `isdefined` forwarding
     @test only(x for x in src.code if x isa ReturnNode).val === true
 end
 
+# The first iteration sees an uninitialized field, subsequent iterations see a value.
+function count_defined_fields(n)
+    r = Ref(Ref{Any}())
+    count = 0
+    for i in 1:n
+        count += isdefined(r[], :x)
+        r[][] = i
+    end
+    return count
+end
+@test count_defined_fields(4) == 3
+
 callit(f, args...) = f(args...)
 function isdefined_elim()
     local arr::Vector{Any}

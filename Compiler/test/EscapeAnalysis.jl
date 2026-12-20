@@ -213,6 +213,12 @@ end
         end
         @test has_all_escape(result[Argument(2)])
     end
+    let # :foreignglobal, with an ID
+        result = code_escapes((Any,)) do p
+            cglobal(p) # may throw for a non-pointer
+        end
+        @test has_thrown_escape(result[Argument(2)])
+    end
 end
 
 @testset "builtins" begin
@@ -306,6 +312,21 @@ end
         idx = only(findall(iscall((result.ir, isdefined)), result.ir.stmts.stmt))
         @test is_load_forwardable(result, idx)
         @test result.eresult.ssamemoryinfo[idx] === false
+    end
+
+    let # setfield! with an explicit ordering
+        result = code_escapes((SafeRef{Any}, Any)) do s, x
+            setfield!(s, :x, x, :not_atomic)
+            nothing
+        end
+        @test !has_thrown_escape(result[Argument(2)])
+        @test !has_thrown_escape(result[Argument(3)])
+        result = code_escapes((SafeRef{Any}, Any)) do s, x
+            setfield!(s, :x, x, :release) # throws since `x` is not an atomic field
+            nothing
+        end
+        @test has_thrown_escape(result[Argument(2)])
+        @test has_thrown_escape(result[Argument(3)])
     end
 end
 
@@ -626,7 +647,7 @@ let result = code_escapes((Bool,String,)) do b, s
         end
     end
     i = only(findall(iscall((result.ir, getfield)), result.ir.stmts.stmt))
-    @test_broken is_load_forwardable(result[SSAValue(i)]) # TODO CFG-aware `MemoryInfo`
+    @test_broken is_load_forwardable(result, i) # TODO CFG-aware `MemoryInfo`
     i = only(findall(isnew, result.ir.stmts.stmt))
     @test has_all_escape(result[SSAValue(i)])
 end
@@ -722,6 +743,15 @@ end
                 $code_escapes((SafeRef{String},)) do s
                     rx = getglobal(___xxx___, :Rx)
                     rx[] = s
+                    nothing
+                end
+            end
+            @test has_all_escape(result[Argument(2)])
+        end
+        # Storing an identity-free value into a literal global object still escapes it.
+        let result = @eval M begin
+                $code_escapes((String,)) do s
+                    $(M.___xxx___.Rx.x)[] = s
                     nothing
                 end
             end
@@ -869,7 +899,7 @@ end
         r = only(findall(isreturn, result.ir.stmts.stmt))
         findall(1:length(result.ir.stmts)) do i
             if isnew(result.ir.stmts[i][:stmt])
-                t = result.ir.stmts[i][:type]
+                t = Compiler.widenconst(result.ir.stmts[i][:type])
                 return t === SafeRef{String}  || # o1
                        t === SafeRef{SafeRef}    # o2
             end
@@ -1127,7 +1157,7 @@ end
             @test is_load_forwardable_old(result[SSAValue(i)])
         end
         for i in findall(isnew, result.ir.stmts.stmt)
-            if result.ir[SSAValue(i)][:type] <: SafeRef
+            if Compiler.widenconst(result.ir[SSAValue(i)][:type]) <: SafeRef
                 @test is_load_forwardable_old(result[SSAValue(i)])
             end
         end
@@ -1149,7 +1179,7 @@ end
             @test is_load_forwardable_old(result[SSAValue(i)])
         end
         for i in findall(isnew, result.ir.stmts.stmt)
-            if result.ir[SSAValue(i)][:type] <: SafeRef
+            if Compiler.widenconst(result.ir[SSAValue(i)][:type]) <: SafeRef
                 @test is_load_forwardable_old(result[SSAValue(i)])
             end
         end
@@ -1444,7 +1474,7 @@ end
         @test has_return_escape(result[Argument(3)], r) # baz
         @test has_return_escape(result[Argument(4)], r) # qux
         for new in findall(isnew, result.ir.stmts.stmt)
-            if !(result.ir[SSAValue(new)][:type] <: Base.RefValue)
+            if !(Compiler.widenconst(result.ir[SSAValue(new)][:type]) <: Base.RefValue)
                 @test is_load_forwardable_old(result[SSAValue(new)])
             end
         end
@@ -1504,7 +1534,7 @@ let result = @code_escapes compute(MPoint, 1+.5im, 2+.5im, 2+.25im, 4+.75im)
     for i in findall(1:length(result.ir.stmts)) do idx
                  inst = result.ir[SSAValue(idx)]
                  stmt = inst[:stmt]
-                 return (isnew(stmt) || isϕ(stmt)) && inst[:type] <: MPoint
+                 return (isnew(stmt) || isϕ(stmt)) && Compiler.widenconst(inst[:type]) <: MPoint
              end
         @test is_load_forwardable_old(result[SSAValue(i)])
     end
@@ -1520,7 +1550,7 @@ let result = @code_escapes compute(MPoint(1+.5im, 2+.5im), MPoint(2+.25im, 4+.75
     idxs = findall(1:length(result.ir.stmts)) do idx
         inst = result.ir[SSAValue(idx)]
         stmt = inst[:stmt]
-        return isnew(stmt) && inst[:type] <: MPoint
+        return isnew(stmt) && Compiler.widenconst(inst[:type]) <: MPoint
     end
     @assert length(idxs) == 1
     @test_broken is_load_forwardable_old(result[SSAValue(only(idxs))])
@@ -1537,7 +1567,7 @@ let result = @code_escapes compute!(MPoint(1+.5im, 2+.5im), MPoint(2+.25im, 4+.7
     for i in findall(1:length(result.ir.stmts)) do idx::Int
                  inst = result.ir[SSAValue(idx)]
                  stmt = inst[:stmt]
-                 return isnew(stmt) && inst[:type] <: MPoint
+                 return isnew(stmt) && Compiler.widenconst(inst[:type]) <: MPoint
              end
         @test is_load_forwardable_old(result[SSAValue(i)])
     end
@@ -1763,6 +1793,16 @@ end
 @test (@code_escapes scope_folding()) isa EAUtils.EscapeAnalysisResult
 @test (@code_escapes scope_folding_opt()) isa EAUtils.EscapeAnalysisResult
 
+# A scope without a catch block does not intercept an exception.
+let ir = make_ircode(Any[
+        Core.EnterNode(0, 1),
+        Expr(:call, GlobalRef(Core, :typeassert), Argument(2), String),
+        Expr(:leave, SSAValue(1)),
+        ReturnNode(nothing)
+    ]; slottypes=Any[Any,Any])
+    @test has_thrown_escape(code_escapes(ir, 2)[Argument(2)])
+end
+
 # flow-sensitivity
 # ================
 
@@ -1919,8 +1959,9 @@ let result = code_escapes(get_value, (Int,Any))
     idx = only(findall(isnew, result.ir.stmts.stmt))
     idxs = findall(result.ir.stmts.stmt) do @nospecialize x
         return iscall((result.ir, getfield))(x) &&
-               x.args[1] == SSAValue(idx)
+               x.args[2] === SSAValue(idx)
     end
+    @test length(idxs) == 2
     for idx = idxs
         @test is_load_forwardable(result, idx)
     end
@@ -1978,6 +2019,7 @@ let code = Any[
     # │        nothing::Any
     # └──      return %9
     result = code_escapes(ir, 2)
+    @test result.eresult.ssamemoryinfo[s.id] === false
     idxs = findall(iscall((result.ir, getfield)), result.ir.stmts.stmt)
     for idx = idxs
         @test is_load_forwardable(result, idx)
@@ -2031,7 +2073,66 @@ let result = code_escapes(func_refine_nothrow, (String,))
     idx = only(findall(isnew, result.ir.stmts.stmt))
     @test !has_thrown_escape(result[SSAValue(idx)])
     effects = Base.infer_effects(func_refine_nothrow, (String,))
-    @test_broken Compiler.is_nothrow(effects)
+    @test Compiler.is_nothrow(effects)
+end
+
+@testset "EscapeInfo hash consistent with ==" begin
+    EA = EscapeAnalysis
+    fields = EA.HasIndexableFields(EA.MemoryInfo[
+        EA.UninitializedMemory(), EA.AliasedMemory(SSAValue(1), false),
+        EA.AliasedMemory(EA.AliasedValues((SSAValue(2), SSAValue(3))), true)])
+    infos = [EA.NoEscape(), EA.ArgEscape(), EA.AllEscape(),
+             EA.EscapeInfo(EA.NoEscape(); ReturnEscape=true, Liveness=EA.PCLiveness(1)),
+             EA.EscapeInfo(EA.NoEscape(); ThrownEscape=true, Liveness=EA.PCLiveness(1)),
+             EA.EscapeInfo(EA.NoEscape(); ObjectInfo=fields)]
+    @test hash.(infos) == hash.(copy.(infos))
+    @test allunique(hash.(infos))
+end
+
+@testset "⊑ₑ respects ==" begin
+    ⊑ₑ, ⊥ = EscapeAnalysis.:⊑ₑ, EscapeAnalysis.⊥
+    x = ignore_argescape(⊥)
+    @test x == ⊥
+    @test x ⊑ₑ ⊥
+    y = EscapeAnalysis.ArgEscape()
+    @test y == copy(y) && y !== copy(y)
+    @test y ⊑ₑ copy(y)
+end
+
+# All elements of an alias set share the same escape information, however the set was merged.
+@testset "alias set propagation" begin
+    EA = EscapeAnalysis
+    ir = make_ircode(Any[nothing, nothing, nothing, nothing, ReturnNode(nothing)])
+    function apply!(state, pc, changes...)
+        append!(state.changes, changes)
+        EA.apply_changes!(state, pc)
+        empty!(state.changes)
+    end
+    let state = EA.AnalysisState(ir, 0, nothing)
+        apply!(state, 1, EA.AliasChange(1, 2), EA.AliasChange(3, 4), EA.AliasChange(2, 4))
+        @test sort(EA.getaliases(state, 1)) == 1:4
+        apply!(state, 2, EA.ReturnEscapeChange(1), EA.LivenessChange(1))
+        @test all(i -> has_return_escape(state.currstate[SSAValue(i)], 2), 1:4)
+        apply!(state, 3, EA.AllEscapeChange(4))
+        @test all(i -> state.currstate[SSAValue(i)] === EA.⊤, 1:4)
+        apply!(state, 4, EA.ReturnEscapeChange(3), EA.LivenessChange(3))
+        @test all(i -> state.currstate[SSAValue(i)] === EA.⊤, 1:4)
+    end
+    let state = EA.AnalysisState(ir, 0, nothing)
+        apply!(state, 1, EA.AliasChange(1, 2), EA.ReturnEscapeChange(1), EA.LivenessChange(1))
+        apply!(state, 2, EA.AliasChange(3, 4), EA.ThrownEscapeChange(4), EA.LivenessChange(4))
+        apply!(state, 3, EA.AliasChange(2, 3))
+        @test all(1:4) do i
+            x = state.currstate[SSAValue(i)]
+            return has_return_escape(x, 1) && has_thrown_escape(x) && 2 in x.Liveness
+        end
+        apply!(state, 5, EA.LivenessChange(1))
+        @test all(i -> 5 in state.currstate[SSAValue(i)].Liveness, 1:4)
+        @test state.currstate[SSAValue(5)] === EA.⊥ && EA.getaliases(state, 5) === nothing
+        apply!(state, 5, EA.AllEscapeChange(2))
+        @test all(i -> state.currstate[SSAValue(i)] === EA.⊤, 1:4)
+        @test state.currstate[SSAValue(5)] === EA.⊥
+    end
 end
 
 end # module test_EA

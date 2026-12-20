@@ -14,19 +14,19 @@ export
 using Base: Base
 
 # imports
-import Base: !=, ==, copy, delete, delete!, getindex, isempty, setindex!, union!, ∈
+import Base: !=, ==, copy, delete, delete!, getindex, hash, isempty, setindex!, union!, ∈
 # usings
 using Core
 using Core: Builtin, IntrinsicFunction, SimpleVector, ifelse, sizeof
 using Core.IR
 using Base: # Base definitions
-    !, !==, &, *, +, -, :, <, <<, =>, >,
+    !, !==, %, &, *, +, -, :, <, <<, =>, >,
     @__MODULE__, @assert, @eval, @goto, @inbounds, @inline, @isdefined, @label, @noinline,
     @nospecialize, @specialize,
     BitSet, IdDict, IdSet, Pair, UnitRange, Vector, _bits_findnext, append!, copy!, empty!,
     enumerate, error, fill!, first, get, hasintersect, haskey, isassigned, isexpr,
-    last, length, max, min, missing, only, println, push!, pushfirst!, resize!, sizehint!,
-    |, ∉, ≠, ≤, ≥, ⊆, ⊇, ⊈
+    last, length, max, min, missing, objectid, only, println, push!, pushfirst!, resize!, sizehint!,
+    |, ⊻, ∉, ≠, ≤, ≥, ⊆, ⊇, ⊈
 using ..Compiler: # Compiler specific definitions
     @show,
     Compiler, HandlerInfo, IRCode, IR_FLAG_NOTHROW, NewNodeInfo, SimpleHandler,
@@ -261,13 +261,9 @@ struct EscapeInfo
         x::EscapeInfo;
         ReturnEscape::Bool = x.ReturnEscape,
         ThrownEscape::Bool = x.ThrownEscape,
-        ObjectInfo::ObjectInfo = x.ObjectInfo,
-        Liveness::Liveness = x.Liveness)
-        return new(
-            ReturnEscape,
-            ThrownEscape,
-            ObjectInfo,
-            Liveness)
+        ObjectInfo = x.ObjectInfo,
+        Liveness = x.Liveness)
+        return EscapeInfo(ReturnEscape, ThrownEscape, ObjectInfo, Liveness)
     end
 end
 
@@ -326,6 +322,31 @@ x::EscapeInfo == y::EscapeInfo = begin
     x.ObjectInfo == y.ObjectInfo || return false
     x.Liveness == y.Liveness || return false
     return true
+end
+
+# Alias values are IR operands compared by identity. Hash sets independently
+# of iteration order and avoid calling arbitrary user-defined hash methods.
+function hash(x::AliasedMemory, h::UInt)
+    alias = x.alias
+    if alias isa AliasedValues
+        id = UInt(0)
+        for val in alias
+            id ⊻= objectid(val)
+        end
+    else
+        id = objectid(alias)
+    end
+    return hash(id, hash(x.maybeundef, h))
+end
+hash(x::HasIndexableFields, h::UInt) = hash(x.fields, h)
+hash(x::PCLiveness, h::UInt) = hash(x.pcs, h)
+
+const hashei_seed = 0x2fe2deaeb40ac445 % UInt
+function hash(x::EscapeInfo, h::UInt)
+    h = hash(x.ReturnEscape, h ⊻ hashei_seed)
+    h = hash(x.ThrownEscape, h)
+    h = hash(x.ObjectInfo, h)
+    return hash(x.Liveness, h)
 end
 
 """
@@ -636,6 +657,9 @@ function (bbstate1::BlockEscapeState{Sealed1} == bbstate2::BlockEscapeState{Seal
            bbstate1.nstmts == bbstate2.nstmts
 end
 
+hash(x::BlockEscapeState{Sealed}, h::UInt) where Sealed =
+    hash(x.escapes, hash(x.nstmts, hash(x.nargs, hash(Sealed, h))))
+
 const AnalyzableIRElement = Union{Argument,SSAValue}
 
 """
@@ -888,7 +912,7 @@ isaliased(eresult::EscapeResult, x::AnalyzableIRElement, y::AnalyzableIRElement)
 isaliased(eresult::EscapeResult, xidx::Int, yidx::Int) = isaliased(eresult.aliasset, xidx, yidx)
 
 function is_load_forwardable((; ssamemoryinfo)::EscapeResult, pc::Int)
-    memoryinfo = ssamemoryinfo[pc]
+    memoryinfo = get(ssamemoryinfo, pc, UnknownMemory())
     return memoryinfo !== ConflictedMemory() && memoryinfo !== UnknownMemory()
 end
 
@@ -911,7 +935,8 @@ function analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache)
     while true
         local nextbb::Int, nextcurrbb::Int
         bbstart, bbend = first(bbs[currbb].stmts), last(bbs[currbb].stmts)
-        for pc = bbstart:bbend
+        for pos = bbstart:bbend
+            pc = pos
             local new_nodes_counter::Int = 0
             if new_nodes_map === nothing || !haskey(new_nodes_map, pc)
                 stmt = ir[SSAValue(pc)][:stmt]
@@ -925,14 +950,15 @@ function analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache)
                 @label analyze_new_node
                 curridx = n_nodes - new_nodes_counter + 1
                 if curridx ≤ nb
-                    stmt = ir.new_nodes.stmts[attach_before_idxs[curridx]][:stmt]
+                    pc = length(ir.stmts) + attach_before_idxs[curridx]
                 elseif curridx == nb + 1
-                    stmt = ir[SSAValue(pc)][:stmt]
+                    pc = pos
                 else
                     @assert curridx ≤ n_nodes
-                    stmt = ir.new_nodes.stmts[attach_after_idxs[curridx - nb - 1]][:stmt]
+                    pc = length(ir.stmts) + attach_after_idxs[curridx - nb - 1]
                 end
-                isterminator = curridx == n_nodes
+                stmt = ir[SSAValue(pc)][:stmt]
+                isterminator = pos == bbend && curridx == n_nodes
                 new_nodes_counter -= 1
             end
 
@@ -987,7 +1013,7 @@ function analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache)
                         # Accumulate the escape information of the return value
                         # so that it can be expanded in the caller context.
                         retval = stmt.val
-                        if retval isa GlobalRef
+                        if retval isa Union{GlobalRef,Core.BindingPartition}
                             astate.retescape[0] = ⊤
                         elseif retval isa SSAValue || retval isa Argument
                             retinfo = currstate[retval]
@@ -1022,7 +1048,7 @@ function analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache)
                 # propagate the escape information of this block to the exception handler block
                 # even if there are no changes made on this statement
                 if !is_nothrow(ir, pc)
-                    curr_hand = gethandler(astate.handler_info, pc)
+                    curr_hand = get_catch_handler(astate, pc)
                     if curr_hand !== nothing
                         enter_node = ir[SSAValue(curr_hand.enter_idx)][:stmt]::EnterNode
                         if propagate_bbstate!(astate, currstate, enter_node.catch_dest)::Bool
@@ -1163,13 +1189,29 @@ struct AliasChange <: Change
     yidx::Int
 end
 
+# Pending nodes have their own SSA indices, but share their insertion point's
+# handler stack. A scoped value can introduce an EnterNode without a catch.
+function get_catch_handler(astate::AnalysisState, pc::Int)
+    (; ir, handler_info) = astate
+    handler_info === nothing && return nothing
+    if pc > length(ir.stmts)
+        pc = ir.new_nodes.info[pc - length(ir.stmts)].pos
+    end
+    while (handler = gethandler(handler_info, pc)) !== nothing
+        pc = handler.enter_idx
+        enter = ir[SSAValue(pc)][:stmt]::EnterNode
+        enter.catch_dest != 0 && return handler
+    end
+    return nothing
+end
+
 # apply changes, equalize updated escape information across the aliases sets,
 # and also return a new escape state for the exception handler block
 # if the current statement is inside a `try` block
 function apply_changes!(astate::AnalysisState, pc::Int)
     @assert isempty(astate.equalized_roots) "`astate.equalized_roots` should be empty"
     nothrow = is_nothrow(astate.ir, pc)
-    curr_hand = gethandler(astate.handler_info, pc)
+    curr_hand = get_catch_handler(astate, pc)
     for change in astate.changes
         if change isa AllEscapeChange
             apply_all_escape_change!(astate, change)
@@ -1469,9 +1511,9 @@ end
 
 function add_alias_change!(astate::AnalysisState, @nospecialize(x), @nospecialize(y))
     @assert isempty(astate.visited) "non-empty visited set"
-    if isa(x, GlobalRef)
+    if isa(x, Union{GlobalRef,Core.BindingPartition})
         _add_all_escape_change!(astate, y)
-    elseif isa(y, GlobalRef)
+    elseif isa(y, Union{GlobalRef,Core.BindingPartition})
         _add_all_escape_change!(astate, x)
     else
         with_profitable_irvals(astate, x, y) do xidx::Int, yidx::Int
@@ -1485,7 +1527,7 @@ function add_alias_change!(astate::AnalysisState, @nospecialize(x), @nospecializ
 end
 
 function _add_alias_change!(astate::AnalysisState, xidx::Int, @nospecialize(y))
-    if isa(y, GlobalRef)
+    if isa(y, Union{GlobalRef,Core.BindingPartition})
         return __add_all_escape_change!(astate, xidx)
     end
     with_profitable_irval(astate, y) do yidx::Int
@@ -1570,7 +1612,7 @@ function analyze_stmt!(astate::AnalysisState, pc::Int, @nospecialize(stmt))
         if isdefined(stmt, :val)
             add_alias_change!(astate, SSAValue(pc), stmt.val)
         end
-    elseif isa(stmt, GlobalRef) # global load
+    elseif isa(stmt, Union{GlobalRef,Core.BindingPartition}) # global load
         add_all_escape_change!(astate, SSAValue(pc))
     elseif isa(stmt, SSAValue)
         add_alias_change!(astate, SSAValue(pc), stmt)
@@ -1659,7 +1701,7 @@ function analyze_invoke!(astate::AnalysisState, pc::Int, args::Vector{Any})
             # to consider the possibility of aliasing between them and the return value.
             for argidx = first_idx:last_idx
                 arg = args[argidx]
-                if arg isa GlobalRef
+                if arg isa Union{GlobalRef,Core.BindingPartition}
                     continue # :effect_free guarantees that nothing escapes to the global scope
                 end
                 if !is_identity_free_argtype(argextype(arg, astate.ir))
@@ -1729,16 +1771,15 @@ end
 # bitcast of its one (pointer) argument, but be conservative anyway
 function analyze_foreignglobal!(astate::AnalysisState, pc::Int, args::Vector{Any})
     nargs = length(args)
-    if nargs != 1
+    if !(1 ≤ nargs ≤ 2) # (target[, id])
         # invalid foreignglobal, no escape
         return
     end
     name = args[1]
     nothrow = is_nothrow(astate.ir, pc)
-    name_info = nothrow ? ⊥ : ThrownEscape(pc)
     if !isexpr(name, :tuple)
-        add_escape_change!(astate, name, name_info)
-        add_liveness_change!(astate, name, pc)
+        nothrow || add_thrown_escape_change!(astate, name)
+        add_liveness_change!(astate, name)
     end
 end
 
@@ -1902,6 +1943,9 @@ function analyze_builtin!(::typeof(isdefined), astate::AnalysisState, pc::Int, a
     else
         return false
     end
+    # A backedge can invalidate a previously constant result. Recompute
+    # it from the merged state, including when field information was lost.
+    delete!(astate.ssamemoryinfo, pc)
     ObjectInfo = objinfo.ObjectInfo
     ObjectInfo isa HasIndexableFields || return false
     fval = try_compute_field(ir, args[3])
@@ -1955,14 +1999,10 @@ function analyze_builtin!(::typeof(getfield), astate::AnalysisState, pc::Int, ar
             nothrow |= !xfinfo.maybeundef # refine `nothrow` information if possible
             traverse_aliased_memory(xfinfo) do @nospecialize aval
                 add_alias_change!(astate, SSAValue(pc), aval)
-                if !haskey(astate.ssamemoryinfo, pc)
-                    if xfinfo.maybeundef
-                        astate.ssamemoryinfo[pc] = ConflictedMemory() # TODO CFG-aware load-forwarding facts
-                    else
-                        astate.ssamemoryinfo[pc] = aval
-                    end
-                elseif astate.ssamemoryinfo[pc] !== aval
+                if xfinfo.maybeundef || get(astate.ssamemoryinfo, pc, aval) !== aval
                     astate.ssamemoryinfo[pc] = ConflictedMemory() # TODO CFG-aware load-forwarding facts
+                else
+                    astate.ssamemoryinfo[pc] = aval
                 end
             end
         end
@@ -1985,14 +2025,15 @@ function analyze_builtin!(::typeof(setfield!), astate::AnalysisState, pc::Int, a
     obj = args[2]
     typ = widenconst(argextype(obj, ir))
     val = args[4]
-    if hasintersect(typ, Module) # global store
-        add_all_escape_change!(astate, val)
-        return false
-    elseif isa(obj, SSAValue) || isa(obj, Argument)
-        objinfo = bbstate[obj]
-    else
-        # unanalyzable object (e.g. obj::GlobalRef): escape field value conservatively
-        add_all_escape_change!(astate, val)
+    objinfo = obj isa AnalyzableIRElement ? bbstate[obj] : nothing
+    if hasintersect(typ, Module) || objinfo === nothing || has_all_escape(objinfo)
+        # A store into a global or unanalyzable object escapes even an
+        # identity-free value such as a String.
+        xidx = iridx(val, bbstate)
+        if xidx !== nothing
+            __add_all_escape_change!(astate, xidx)
+            empty!(astate.visited)
+        end
         return false
     end
     ObjectInfo = objinfo.ObjectInfo

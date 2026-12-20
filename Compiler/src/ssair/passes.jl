@@ -138,6 +138,10 @@ end
 function ea_forwarded_load_replacement(@nospecialize(val))
     val isa SSAValue && return val
     val isa Argument && return val
+    # These are already IR operands. A global load cannot be moved to the
+    # point of use, and quoting it would turn the load into a literal.
+    val isa QuoteNode && return val
+    val isa Union{GlobalRef,Core.BindingPartition,Expr} && return nothing
     is_inlineable_constant(val) && return quoted(val)
     return nothing
 end
@@ -170,7 +174,12 @@ function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningSt
         ea_value_dominates_load(ir, domtree, idx, val) || continue
         replacement = ea_forwarded_load_replacement(val)
         replacement === nothing && continue
-        inst[:stmt] = replacement
+        narrowed = narrow_forwarded_value(replacement, argextype(replacement, ir), inst[:type])
+        if narrowed === nothing
+            inst[:stmt] = replacement
+        else
+            inst[:stmt], inst[:type] = narrowed
+        end
         add_flag!(inst, IR_FLAG_REFINED)
     end
     return ir
@@ -1976,7 +1985,7 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
                 # mostly likely to edges of `PhiNode`
                 hasaliases = EscapeAnalysis.getaliases(eresult, SSAValue(defidx)) !== nothing
                 einfo = eresult[SSAValue(defidx)]
-                if !hasaliases && EscapeAnalysis.has_no_escape(einfo)
+                if !hasaliases && einfo !== nothing && EscapeAnalysis.has_no_escape(einfo)
                     already = BitSet(use.idx for use in defuse.uses)
                     Liveness = einfo.Liveness
                     if Liveness isa EscapeAnalysis.PCLiveness
