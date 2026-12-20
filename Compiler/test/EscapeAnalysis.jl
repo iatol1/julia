@@ -2117,6 +2117,10 @@ end
         @test all(i -> state.currstate[SSAValue(i)] === EA.⊤, 1:4)
         apply!(state, 4, EA.ReturnEscapeChange(3), EA.LivenessChange(3))
         @test all(i -> state.currstate[SSAValue(i)] === EA.⊤, 1:4)
+        # A definition revisited on a backedge cannot undo the escape.
+        apply!(state, 5, EA.AllEscapeChange(5))
+        apply!(state, 5, EA.ObjectInfoChange(5, EA.HasIndexableFields(EA.MemoryInfo[])))
+        @test state.currstate[SSAValue(5)] === EA.⊤
     end
     let state = EA.AnalysisState(ir, 0, nothing)
         apply!(state, 1, EA.AliasChange(1, 2), EA.ReturnEscapeChange(1), EA.LivenessChange(1))

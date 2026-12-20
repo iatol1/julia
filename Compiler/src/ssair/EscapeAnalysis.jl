@@ -1322,7 +1322,11 @@ end
 # COMBAK support weak update
 function apply_object_info_change!(astate::AnalysisState, change::ObjectInfoChange)
     (; xidx, ObjectInfo) = change
-    astate.currstate[xidx] = EscapeInfo(astate.currstate[xidx]; ObjectInfo)
+    # A loop can revisit a definition after the object escaped on a backedge.
+    # A strong field update must not turn an all-escape state into a local object.
+    xinfo = astate.currstate[xidx]
+    xinfo === ⊤ && return nothing
+    astate.currstate[xidx] = EscapeInfo(xinfo; ObjectInfo)
     record_equalized_root!(astate, xidx)
 end
 
