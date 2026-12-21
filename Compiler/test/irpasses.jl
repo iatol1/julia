@@ -338,7 +338,7 @@ let
         @test users === scratch
         @test users == Compiler.ea_load_users(ir, result, 3)
         user = users[3]
-        @test user == (twice ? (op === (+) ? Compiler.EA_TWO_BOXED_USES : -1) : 6)
+        @test user == (twice ? (op === (+) ? Compiler.EA_KEEP_BOX : -1) : 6)
         @test users[5] == -1
         @test Compiler.ea_would_rebox(ir, result, 3, user) == (op === (+))
         ir[SSAValue(6)][:stmt] = Expr(:call, QuoteNode(setfield!), SSAValue(1), 1, SSAValue(3))
@@ -358,6 +358,49 @@ let
     keep_box(+, true)
     keep_box(===)
     keep_box(===, true)
+end
+
+# Additional uses must not discard a box needed twice in the defining block.
+let
+    src = code_typed1((Int,)) do x
+        v = Ref(Ref{Any}(x))[][]
+        return 2v + 3v + 4v
+    end
+    @test count(iscall((src, getfield)), src.code) == 1
+    src = code_typed1((Int,)) do x
+        v = Ref(Ref{Any}(x))[][]
+        return 2v + 3v, v === x
+    end
+    @test count(iscall((src, getfield)), src.code) == 1
+    src = code_typed1((Int, Bool)) do x, b
+        v = Ref(Ref{Any}(x))[][]
+        return b ? (2v + 3v + 4v)::Int : 0
+    end
+    @test is_scalar_replaced(src)
+    src = code_typed1((Int,)) do x
+        v = Ref(Ref{Any}(x))[][]
+        return 2(v::Int) + 3(v::Int) + 4(v::Int)
+    end
+    @test is_scalar_replaced(src)
+end
+
+# The asserted value and a conflicting load share a returned, boxed tuple.
+let
+    src = code_typed1((Int,)) do x
+        r = Ref(Ref{Any}(x))
+        v = r[][]
+        r[][] = x + 1
+        return (v::Int), r[][]
+    end
+    @test count(iscall((src, getfield)), src.code) == 2
+    @test count(iscall((src, typeassert)), src.code) == 1
+    src = code_typed1((Int,)) do x
+        r = Ref(Ref{Any}(x))
+        v = r[][]
+        r[][] = x + 1
+        return (v::Int) + 1, r[][]
+    end
+    @test count(iscall((src, getfield)), src.code) == 1
 end
 
 # Keep users of widely separated loads distinct.

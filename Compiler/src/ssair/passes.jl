@@ -176,21 +176,24 @@ function ea_boxed_slot(@nospecialize(typ), field::Int)
     return isabstracttype(fieldtype(typ, field)) && DataTypeFieldDesc(typ)[field].isptr
 end
 
-function ea_returned_tuple(ir::IRCode, pc::Int, idx::Int, stmt::Expr)
+function ea_returned_tuple(ir::IRCode, pc::Int, idx::Int, stmt::Expr, @nospecialize(slot_type = Any))
     pc < length(ir.stmts) || return false
     ret = ir[SSAValue(pc+1)][:stmt]
     ret isa ReturnNode && isdefined(ret, :val) && ret.val === SSAValue(pc) || return false
     typ = argextype_widened(SSAValue(pc), ir)
-    typ isa DataType && typ <: Tuple || return false
+    typ isa DataType && typ <: Tuple && !isconcretetype(typ) || return false
+    found = false
     for i = 2:length(stmt.args)
         stmt.args[i] === SSAValue(idx) || continue
         try_compute_fieldidx(typ, i-1) === nothing && return false
-        fieldtype(typ, i-1) === Any || return false
+        fieldtype(typ, i-1) === slot_type || return false
+        found = true
     end
-    return true
+    return found
 end
 
 const EA_TWO_BOXED_USES = -2
+const EA_KEEP_BOX = -3
 
 # A second appearance alone is insufficient. Both uses need to consume
 # a box. Exclude identity tests, type assertions and intrinsic calls.
@@ -212,10 +215,30 @@ function ea_box_consumer(ir::IRCode, idx::Int, pc::Int)
     return length(args) == 3 && f !== nothing && !(f isa Union{Builtin,IntrinsicFunction})
 end
 
+# canonicalize_typeassert! emits an assertion and a PiNode of the same value.
+# Keep the load if the refined value is itself returned alongside an unresolved
+# read of the same field. Leave the assertion and refinement in place.
+function ea_asserted_tuple(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, pc::Int, pi::PiNode)
+    idx < pc-1 || return false
+    check = ir[SSAValue(pc-1)][:stmt]
+    is_known_call(check, typeassert, ir) || return false
+    length(check.args) == 3 && check.args[2] === SSAValue(idx) || return false
+    tuple_pc = last(ir.cfg.blocks[block_for_inst(ir.cfg, idx)].stmts) - 1
+    pc < tuple_pc || return false
+    use = ir[SSAValue(tuple_pc)][:stmt]
+    is_known_call(use, tuple, ir) || return false
+    ea_returned_tuple(ir, tuple_pc, pc, use, pi.typ) || return false
+    load = ir[SSAValue(idx)][:stmt]
+    is_known_call(load, getfield, ir) || return false
+    return ea_tuple_has_peer(ir, eresult, load, use)
+end
+
 # After complete and the last mutable SROA rewrite the compactor's counts
 # are dead and may be stale. Reuse the storage and recount current users.
-# A positive entry identifies one user, 0 means unused, -1 ignores a slot,
-# and EA_TWO_BOXED_USES means that both operand positions require boxes.
+# A positive entry identifies one user, 0 means unused and -1 ignores a slot.
+# If the first two users need boxes in the load's block, a later scalar use
+# cannot undo that cost. Otherwise keep the existing two-use limit since
+# control flow can skip one or both of the consumers.
 function ea_load_users(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, first_load::Int,
                        scratch::Union{Nothing,Vector{Int}}=nothing)
     n = length(ir.stmts)
@@ -228,7 +251,8 @@ function ea_load_users(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, first_l
     end
     # Include loop phis before the load and pending uses of main-stream values.
     for pc = 1:(n + length(ir.new_nodes))
-        for ref in userefs(ir[SSAValue(pc)][:stmt])
+        stmt = ir[SSAValue(pc)][:stmt]
+        for ref in userefs(stmt)
             val = ref[]
             val isa SSAValue && first_load <= val.id <= n || continue
             idx = val.id
@@ -238,8 +262,13 @@ function ea_load_users(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, first_l
                 users[idx] = -1
             elseif user == 0
                 users[idx] = pc
+            elseif user == EA_KEEP_BOX
+                continue
+            elseif user == pc-1 && stmt isa PiNode && ea_asserted_tuple(ir, eresult, idx, pc, stmt)
+                users[idx] = EA_KEEP_BOX
             elseif user > 0 && ea_box_consumer(ir, idx, user) && ea_box_consumer(ir, idx, pc)
-                users[idx] = EA_TWO_BOXED_USES
+                block_end = last(ir.cfg.blocks[block_for_inst(ir.cfg, idx)].stmts)
+                users[idx] = pc <= block_end ? EA_KEEP_BOX : EA_TWO_BOXED_USES
             else
                 users[idx] = -1
             end
@@ -272,19 +301,25 @@ function ea_unresolved_peer(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, lo
     return ea_same_boxed_field(ir, eresult, load, other_load)
 end
 
+function ea_tuple_has_peer(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, load::Expr, use::Expr)
+    for j = 2:length(use.args)
+        ea_unresolved_peer(ir, eresult, load, use.args[j]) && return true
+    end
+    return false
+end
+
 function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, user::Int)
     load = ir[SSAValue(idx)][:stmt]::Expr
-    user == EA_TWO_BOXED_USES && return isempty(ir.new_nodes) && ea_boxed_field(ir, load)
+    if user == EA_KEEP_BOX || user == EA_TWO_BOXED_USES
+        return isempty(ir.new_nodes) && ea_boxed_field(ir, load)
+    end
     user > idx || return false
     use = ir[SSAValue(user)][:stmt]
     isexpr(use, :call) || return false
     args = use.args
     if is_known_call(use, tuple, ir)
         ea_returned_tuple(ir, user, idx, use) || return false
-        for j = 2:length(args)
-            ea_unresolved_peer(ir, eresult, load, args[j]) && return true
-        end
-        return false
+        return ea_tuple_has_peer(ir, eresult, load, use)
     end
     isempty(ir.new_nodes) || return false
     user <= last(ir.cfg.blocks[block_for_inst(ir.cfg, idx)].stmts) || return false
