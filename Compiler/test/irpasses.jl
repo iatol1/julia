@@ -372,14 +372,42 @@ let
         return 2v + 3v, v === x
     end
     @test count(iscall((src, getfield)), src.code) == 1
+    src = code_typed1((Int,)) do x
+        v = Ref(Ref{Any}(x))[][]
+        return 2(v::Int) + 3(v::Int) + 4(v::Int)
+    end
+    @test is_scalar_replaced(src)
+end
+
+# Share a box only on the path that needs it. Mutually exclusive calls
+# must not cause an eager box on the path that skips all of them.
+let
     src = code_typed1((Int, Bool)) do x, b
         v = Ref(Ref{Any}(x))[][]
         return b ? (2v + 3v + 4v)::Int : 0
     end
-    @test is_scalar_replaced(src)
-    src = code_typed1((Int,)) do x
+    branch = only(findall(x -> x isa GotoIfNot, src.code))
+    holder = only(findall(isnew, src.code))
+    load = only(findall(iscall((src, getfield)), src.code))
+    calls = findall(iscall((src, *)), src.code)
+    @test length(calls) == 3
+    @test branch < holder < load < first(calls) <= last(calls) < src.code[branch].dest
+    @test !ismutabletype(src.ssavaluetypes[holder])
+    @test src.code[load].args[2] === SSAValue(holder)
+    @test all(i -> src.code[i].args[3] === SSAValue(load), calls)
+    src = code_typed1((Int, Bool, Base.RefValue{Base.RefValue{Any}})) do x, b, dst
+        a = Ref(Ref{Any}(x))[]
+        v = a[]
+        dst[] = a
+        return b ? (2v + 3v)::Int : 0
+    end
+    @test only(findall(iscall((src, getfield)), src.code)) < only(findall(x -> x isa GotoIfNot, src.code))
+    src = code_typed1((Int, Int)) do x, i
         v = Ref(Ref{Any}(x))[][]
-        return 2(v::Int) + 3(v::Int) + 4(v::Int)
+        i == 1 && return (2v)::Int
+        i == 2 && return (3v)::Int
+        i == 3 && return (4v)::Int
+        return 0
     end
     @test is_scalar_replaced(src)
 end

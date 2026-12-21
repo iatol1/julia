@@ -233,12 +233,29 @@ function ea_asserted_tuple(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx
     return ea_tuple_has_peer(ir, eresult, load, use)
 end
 
+# A single predecessor ensures we cannot enter the use block repeatedly
+# (e.g. via a loop backedge) without also executing the original load.
+function ea_boxed_uses(ir::IRCode, idx::Int, first_use::Int, pc::Int)
+    def = block_for_inst(ir.cfg, idx)
+    block_end = last(ir.cfg.blocks[def].stmts)
+    pc <= block_end && return EA_KEEP_BOX
+    if first_use > block_end && ir[SSAValue(block_end)][:stmt] isa GotoIfNot
+        bb = ir.cfg.blocks[block_for_inst(ir.cfg, first_use)]
+        if pc <= last(bb.stmts) && length(bb.preds) == 1 && bb.preds[1] == def
+            return length(ir.stmts) + first_use
+        end
+    end
+    return EA_TWO_BOXED_USES
+end
+
 # After complete and the last mutable SROA rewrite the compactor's counts
 # are dead and may be stale. Reuse the storage and recount current users.
-# A positive entry identifies one user, 0 means unused and -1 ignores a slot.
+# Entries in 1:n identify one user, 0 means unused and -1 ignores a slot.
 # If the first two users need boxes in the load's block, a later scalar use
-# cannot undo that cost. Otherwise keep the existing two-use limit since
-# control flow can skip one or both of the consumers.
+# cannot undo that cost. For a pair in one conditional successor, remember
+# n + first_use. Keep the original box for exactly two uses, since the owner
+# may still be live. On a third boxed use in that block, record the first
+# use below EA_KEEP_BOX to share the forwarded value in the successor.
 function ea_load_users(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, first_load::Int,
                        scratch::Union{Nothing,Vector{Int}}=nothing)
     n = length(ir.stmts)
@@ -264,11 +281,15 @@ function ea_load_users(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, first_l
                 users[idx] = pc
             elseif user == EA_KEEP_BOX
                 continue
+            elseif user > n || user < EA_KEEP_BOX
+                first_use = user > n ? user - n : EA_KEEP_BOX - user
+                bb = ir.cfg.blocks[block_for_inst(ir.cfg, first_use)]
+                users[idx] = pc <= last(bb.stmts) && ea_box_consumer(ir, idx, pc) ?
+                    EA_KEEP_BOX - first_use : -1
             elseif user == pc-1 && stmt isa PiNode && ea_asserted_tuple(ir, eresult, idx, pc, stmt)
                 users[idx] = EA_KEEP_BOX
             elseif user > 0 && ea_box_consumer(ir, idx, user) && ea_box_consumer(ir, idx, pc)
-                block_end = last(ir.cfg.blocks[block_for_inst(ir.cfg, idx)].stmts)
-                users[idx] = pc <= block_end ? EA_KEEP_BOX : EA_TWO_BOXED_USES
+                users[idx] = ea_boxed_uses(ir, idx, user, pc)
             else
                 users[idx] = -1
             end
@@ -308,10 +329,11 @@ function ea_tuple_has_peer(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, loa
     return false
 end
 
-function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, user::Int)
+function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, user::Int,
+                        no_pending::Bool=isempty(ir.new_nodes))
     load = ir[SSAValue(idx)][:stmt]::Expr
-    if user == EA_KEEP_BOX || user == EA_TWO_BOXED_USES
-        return isempty(ir.new_nodes) && ea_boxed_field(ir, load)
+    if user == EA_KEEP_BOX || user == EA_TWO_BOXED_USES || user > length(ir.stmts)
+        return no_pending && ea_boxed_field(ir, load)
     end
     user > idx || return false
     use = ir[SSAValue(user)][:stmt]
@@ -321,7 +343,7 @@ function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::I
         ea_returned_tuple(ir, user, idx, use) || return false
         return ea_tuple_has_peer(ir, eresult, load, use)
     end
-    isempty(ir.new_nodes) || return false
+    no_pending || return false
     user <= last(ir.cfg.blocks[block_for_inst(ir.cfg, idx)].stmts) || return false
     if is_known_call(use, setfield!, ir)
         return ea_box_consumer(ir, idx, user) && ea_same_boxed_field(ir, eresult, load, use)
@@ -333,6 +355,26 @@ function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::I
     return ea_unresolved_peer(ir, eresult, load, other)
 end
 
+# A forwarded scalar would be boxed separately at each dynamic call. An
+# immutable aggregate with one pointer field gives codegen a single boxed
+# value without allocating the aggregate. Use the forwarded snapshot here:
+# rereading the original mutable field after the branch could see a new value.
+function ea_share_box!(ir::IRCode, idx::Int, first_use::Int)
+    value = SSAValue(idx)
+    T = NamedTuple{(:value,),Tuple{Any}}
+    wrapper = insert_node!(ir, first_use, NewInstruction(Expr(:new, T, value), T))
+    boxed = insert_node!(ir, first_use, NewInstruction(Expr(:call, getfield, wrapper, 1), ir[value][:type]))
+    bb = ir.cfg.blocks[block_for_inst(ir.cfg, first_use)]
+    for pc = first_use:last(bb.stmts)
+        stmt = ir[SSAValue(pc)][:stmt]
+        isexpr(stmt, :call) || continue
+        for i = 2:length(stmt.args)
+            stmt.args[i] === value && (stmt.args[i] = boxed)
+        end
+    end
+    return nothing
+end
+
 function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningState},
                                   scratch::Union{Nothing,Vector{Int}}=nothing)
     has_ea_forwardable_field_query(ir) || return ir
@@ -340,6 +382,8 @@ function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningSt
     eresult = EscapeAnalysis.analyze_escapes(ir, length(ir.argtypes), get_escape_cache′)
     isempty(eresult.ssamemoryinfo) && return ir
     users = nothing
+    # Only pre-existing pending uses can invalidate the original use counts.
+    no_pending = isempty(ir.new_nodes)
     domtree = construct_domtree(ir.cfg.blocks)
     for idx = 1:length(ir.stmts)
         inst = ir[SSAValue(idx)]
@@ -358,7 +402,11 @@ function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningSt
             typ = widenconst(replacement_type)
             if isbitstype(typ) && sizeof(typ) > 1
                 users === nothing && (users = ea_load_users(ir, eresult, idx, scratch))
-                ea_would_rebox(ir, eresult, idx, users[idx]) && continue
+                user = users[idx]
+                ea_would_rebox(ir, eresult, idx, user, no_pending) && continue
+                if user < EA_KEEP_BOX && no_pending && ea_boxed_field(ir, stmt)
+                    ea_share_box!(ir, idx, EA_KEEP_BOX - user)
+                end
             end
         end
         narrowed = narrow_forwarded_value(replacement, replacement_type, inst[:type])
