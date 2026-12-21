@@ -197,7 +197,11 @@ function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::I
     load = ir[SSAValue(idx)][:stmt]::Expr
     args = use.args
     # Storing a boxed value back into the same field can reuse its box.
-    if length(args) == 4 && args[4] === SSAValue(idx) && is_known_call(use, setfield!, ir)
+    if 4 <= length(args) <= 5 && args[4] === SSAValue(idx) && is_known_call(use, setfield!, ir)
+        if length(args) == 5
+            order = argextype(args[5], ir)
+            order isa Const && order.val === :not_atomic || return false
+        end
         return ea_same_boxed_field(ir, eresult, load, use)
     end
     # A generic binary call still needs boxed operands when a second
@@ -207,9 +211,11 @@ function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::I
     other = args[2] === SSAValue(idx) ? args[3] : args[2]
     other isa SSAValue && ir[other][:type] === Any || return false
     get(eresult.ssamemoryinfo, other.id, nothing) isa EscapeAnalysis.ConflictedMemory || return false
-    is_known_call(ir[other][:stmt], getfield, ir) || return false
+    other_load = ir[other][:stmt]
+    is_known_call(other_load, getfield, ir) || return false
+    valid_field_query_options(ir, other_load, true) || return false
     _global_call_singleton(args[1], ir) isa Union{Builtin,IntrinsicFunction} && return false
-    return ea_same_boxed_field(ir, eresult, load, ir[other][:stmt])
+    return ea_same_boxed_field(ir, eresult, load, other_load)
 end
 
 function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningState})

@@ -337,6 +337,10 @@ let
         @test Compiler.ea_would_rebox(ir, result, 3, user) == (op === (+) && !twice)
         ir[SSAValue(6)][:stmt] = Expr(:call, setfield!, SSAValue(1), 1, SSAValue(3))
         @test Compiler.ea_would_rebox(ir, result, 3, 6)
+        push!(ir[SSAValue(6)][:stmt].args, QuoteNode(:not_atomic))
+        @test Compiler.ea_would_rebox(ir, result, 3, 6)
+        ir[SSAValue(6)][:stmt].args[5] = QuoteNode(:release)
+        @test !Compiler.ea_would_rebox(ir, result, 3, 6)
     end
     keep_box(+)
     keep_box(+, true)
