@@ -1707,17 +1707,13 @@ function analyze_stmt!(astate::AnalysisState, pc::Int, @nospecialize(stmt))
             analyze_foreignglobal!(astate, pc, stmt.args)
         elseif is_meta_expr_head(head)
             # meta expressions doesn't account for any usages
-        elseif head === :the_exception || head === :pop_exception
-            # ignore these expressions since escapes via exceptions are handled by `escape_exception!`:
-            # `escape_exception!` conservatively propagates `AllEscape` anyway,
-            # and so escape information imposed on `:the_exception` isn't computed
-        elseif head === :gc_preserve_begin
-            # GC preserve is handled by `escape_gc_preserve!`
+        elseif head === :the_exception || head === :static_parameter || head === :copyast
+            add_all_escape_change!(astate, SSAValue(pc))
+        elseif head === :pop_exception || head === :gc_preserve_begin
+            # GC preserve is handled at the end of the region.
         elseif head === :gc_preserve_end
             analyze_gc_preserve!(astate, pc, stmt.args)
-        elseif head === :static_parameter ||  # this exists statically, not interested in its escape
-               head === :copyast ||           # XXX escape something?
-               head === :isdefined ||         # returns `Bool`, nothing accounts for any escapes
+        elseif head === :isdefined ||         # returns `Bool`, nothing accounts for any escapes
                head === :throw_undef_if_not   # may throwx `UndefVarError`, nothing accounts for any escapes
         else
             @assert head !== :leave "Found unexpected IR element"
@@ -1727,24 +1723,39 @@ function analyze_stmt!(astate::AnalysisState, pc::Int, @nospecialize(stmt))
         analyze_edges!(astate, pc, stmt.values)
     elseif isa(stmt, PiNode)
         if isdefined(stmt, :val)
-            add_alias_change!(astate, SSAValue(pc), stmt.val)
+            add_choice_edge!(astate, SSAValue(pc), stmt.val)
         end
     elseif isa(stmt, PhiCNode)
         analyze_edges!(astate, pc, stmt.values)
     elseif isa(stmt, UpsilonNode)
         if isdefined(stmt, :val)
-            add_alias_change!(astate, SSAValue(pc), stmt.val)
+            add_choice_edge!(astate, SSAValue(pc), stmt.val)
         end
-    elseif isa(stmt, Union{GlobalRef,Core.BindingPartition}) # global load
-        add_all_escape_change!(astate, SSAValue(pc))
-    elseif isa(stmt, SSAValue)
-        add_alias_change!(astate, SSAValue(pc), stmt)
-    elseif isa(stmt, Argument)
-        add_alias_change!(astate, SSAValue(pc), stmt)
+    elseif isa(stmt, AnalyzableIRElement)
+        add_choice_edge!(astate, SSAValue(pc), stmt)
     else
-        # otherwise `stmt` can be inlined literal values etc.
         @assert !isterminator(stmt) "Found unexpected IR element"
+        # A literal or global load may itself be named by an SSA value.
+        add_all_escape_change!(astate, SSAValue(pc))
     end
+end
+
+# Every possible value of a result must contribute to its field facts. Skipping
+# an input without an alias ID would leave the other inputs as the only possible
+# sources of a subsequent load. Keep processing tracked aliases even after widening.
+function add_choice_edge!(astate::AnalysisState, ret::SSAValue, @nospecialize(val))
+    if val isa Union{GlobalRef,Core.BindingPartition}
+        add_all_escape_change!(astate, ret)
+    elseif is_identity_free_argtype(argextype(val, astate.ir))
+        # The value cannot expose mutable aliases, but its fields may differ.
+        add_object_info_change!(astate, ret, ⊤ₒ)
+    elseif val isa AnalyzableIRElement
+        add_alias_change!(astate, ret, val)
+    else
+        # An embedded object or one of its children can be externally reachable.
+        add_all_escape_change!(astate, ret)
+    end
+    return nothing
 end
 
 function analyze_edges!(astate::AnalysisState, pc::Int, edges::Vector{Any})
@@ -1752,7 +1763,7 @@ function analyze_edges!(astate::AnalysisState, pc::Int, edges::Vector{Any})
     for i in 1:length(edges)
         if isassigned(edges, i)
             v = edges[i]
-            add_alias_change!(astate, ret, v)
+            add_choice_edge!(astate, ret, v)
         end
     end
 end
@@ -1824,13 +1835,15 @@ function analyze_invoke!(astate::AnalysisState, pc::Int, args::Vector{Any})
             # to consider the possibility of aliasing between them and the return value.
             for argidx = first_idx:last_idx
                 arg = args[argidx]
-                if arg isa Union{GlobalRef,Core.BindingPartition}
-                    continue # :effect_free guarantees that nothing escapes to the global scope
-                end
-                if !is_identity_free_argtype(argextype(arg, astate.ir))
-                    add_alias_change!(astate, retval, arg)
-                end
+                argt = argextype(arg, astate.ir)
+                # A type used as a constructor does not expose an instance.
+                argidx == first_idx && argt isa Const && argt.val isa Type && continue
+                is_identity_free_argtype(argt) && continue
+                add_choice_edge!(astate, retval, arg)
             end
+            # The effects do not guarantee that the result is one of the arguments.
+            # The callee could also return a fresh object with different fields.
+            add_object_info_change!(astate, retval, ⊤ₒ)
             return nothing
         else
             return add_conservative_changes!(astate, pc, args, 2)
@@ -1915,6 +1928,8 @@ function analyze_foreigncall!(astate::AnalysisState, pc::Int, args::Vector{Any})
         add_conservative_changes!(astate, pc, args)
         return
     end
+    # A foreign call may return a reference to externally accessible storage.
+    add_all_escape_change!(astate, SSAValue(pc))
     argtypes = args[3]::SimpleVector
     nargs = length(argtypes)
     name = args[1]
@@ -1963,7 +1978,8 @@ function analyze_call!(astate::AnalysisState, pc::Int, args::Vector{Any})
         else
             add_fallback_changes!(astate, args, 2)
         end
-        # TODO needs to account for pointer operations?
+        # A pointer load may return an object with unknown contents.
+        add_all_escape_change!(astate, SSAValue(pc))
     elseif f isa Builtin
         result = analyze_builtin!(f, astate, pc, args)
         if result === missing
@@ -1998,14 +2014,10 @@ function analyze_builtin!(::typeof(ifelse), astate::AnalysisState, pc::Int, args
     ret = SSAValue(pc)
     condt = argextype(cond, astate.ir)
     if isa(condt, Const) && (cond = condt.val; isa(cond, Bool))
-        if cond
-            add_alias_change!(astate, th, ret)
-        else
-            add_alias_change!(astate, el, ret)
-        end
+        add_choice_edge!(astate, ret, cond ? th : el)
     else
-        add_alias_change!(astate, th, ret)
-        add_alias_change!(astate, el, ret)
+        add_choice_edge!(astate, ret, th)
+        add_choice_edge!(astate, ret, el)
     end
     return false
 end
@@ -2013,7 +2025,7 @@ end
 function analyze_builtin!(::typeof(typeassert), astate::AnalysisState, pc::Int, args::Vector{Any})
     length(args) == 3 || return false
     _, obj, _ = args
-    add_alias_change!(astate, SSAValue(pc), obj)
+    add_choice_edge!(astate, SSAValue(pc), obj)
     return false
 end
 
@@ -2076,7 +2088,8 @@ function analyze_builtin!(::typeof(isdefined), astate::AnalysisState, pc::Int, a
     typ = widenconst(argextype(obj, ir))
     fidx = try_compute_fieldidx(typ, fval)
     fidx === nothing && return false
-    @assert length(ObjectInfo.fields) ≥ fidx "invalid field index"
+    # A refined receiver can have more fields than the alternatives seen so far.
+    fidx > length(ObjectInfo.fields) && return false
     xfinfo = ObjectInfo.fields[fidx]
     if xfinfo isa UninitializedMemory
         astate.ssamemoryinfo[pc] = false
@@ -2112,7 +2125,7 @@ function analyze_builtin!(::typeof(getfield), astate::AnalysisState, pc::Int, ar
         fval === nothing && @goto conservative_propagation
         fidx = try_compute_fieldidx(typ, fval)
         fidx === nothing && @goto conservative_propagation
-        @assert length(ObjectInfo.fields) ≥ fidx "invalid field index"
+        fidx > length(ObjectInfo.fields) && @goto conservative_propagation
         xfinfo = ObjectInfo.fields[fidx]
         if xfinfo isa UninitializedMemory
             # `UndefRefError` should be raised here
@@ -2121,7 +2134,7 @@ function analyze_builtin!(::typeof(getfield), astate::AnalysisState, pc::Int, ar
             xfinfo::AliasedMemory
             nothrow |= !xfinfo.maybeundef # refine `nothrow` information if possible
             traverse_aliased_memory(xfinfo) do @nospecialize aval
-                add_alias_change!(astate, SSAValue(pc), aval)
+                add_choice_edge!(astate, retval, aval)
                 if xfinfo.maybeundef || get(astate.ssamemoryinfo, pc, aval) !== aval
                     astate.ssamemoryinfo[pc] = ConflictedMemory() # TODO CFG-aware load-forwarding facts
                 else
@@ -2157,6 +2170,7 @@ function analyze_builtin!(::typeof(setfield!), astate::AnalysisState, pc::Int, a
             __add_all_escape_change!(astate, xidx)
             empty!(astate.visited)
         end
+        add_choice_edge!(astate, SSAValue(pc), val)
         return false
     end
     ObjectInfo = objinfo.ObjectInfo
@@ -2165,7 +2179,7 @@ function analyze_builtin!(::typeof(setfield!), astate::AnalysisState, pc::Int, a
         fval === nothing && @goto conservative_propagation
         fidx = try_compute_fieldidx(typ, fval)
         fidx === nothing && @goto conservative_propagation
-        @assert length(ObjectInfo.fields) ≥ fidx "invalid field index"
+        fidx > length(ObjectInfo.fields) && @goto conservative_propagation
         ObjectInfo = copy(ObjectInfo)
         ObjectInfo.fields[fidx] = AliasedMemory(val, false)
         add_object_info_change!(astate, obj, ObjectInfo)
@@ -2178,7 +2192,7 @@ function analyze_builtin!(::typeof(setfield!), astate::AnalysisState, pc::Int, a
         add_alias_change!(astate, obj, val)      # 2
     end
     # also propagate escape information imposed on the return value of this `setfield!`
-    add_alias_change!(astate, val, SSAValue(pc))
+    add_choice_edge!(astate, SSAValue(pc), val)
     return false
 end
 

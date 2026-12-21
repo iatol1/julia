@@ -318,6 +318,56 @@ let # nested mutable fields handled by EA-backed field forwarding
     @test is_scalar_replaced(src)
 end
 
+# Every possible input must contribute to EA's field facts, including literal
+# objects embedded in IR and mutable children reached through another field.
+const ea_literal = Ref(771)
+const ea_empty_literal = Ref{Any}()
+@eval begin
+    ea_phi(c, x) = (c ? Ref(x) : $ea_literal)[]
+    ea_select(c, x) = ifelse(!c, $ea_literal, Ref(x))[]
+    ea_wrap(c, x) = (c ? ImmutableRef(Ref(x)) : $(ImmutableRef(ea_literal)))[][]
+    ea_nested(c, x) = (c ? Ref(Ref(x)) : Ref($ea_literal))[][]
+    ea_initialized(c, x) = isdefined(ifelse(c, Ref{Any}(x), $ea_empty_literal), :x)
+    ea_undef(c, x) = (c ? Ref{Any}(x) : $ea_empty_literal)[]
+    function ea_store(c, x)
+        r = Ref(Ref(x))
+        c || (r[] = $ea_literal)
+        return r[][], r
+    end
+    function ea_catch(c, x)
+        r = $ea_literal
+        try
+            c && (r = Ref(x))
+            throw(nothing)
+        catch
+            return r[]
+        end
+    end
+end
+@noinline ea_choose(c, x, y) = c ? x : y
+@eval ea_indirect(c, x) = ea_choose(c, Ref(x), $ea_literal)[]
+@noinline ea_fresh(c, x) = c ? x : Ref(771)
+ea_returned(c, x) = ea_fresh(c, Ref(x))[]
+
+@testset "EA field forwarding across choices" begin
+    for y in (771, 1771)
+        ea_literal[] = y
+        for f in (ea_phi, ea_select, ea_wrap, ea_nested, ea_catch, ea_indirect)
+            @test Base.invokelatest(f, true, 1234) == 1234
+            @test Base.invokelatest(f, false, 1234) == y
+        end
+        value, outer = Base.invokelatest(ea_store, false, 1234)
+        @test outer[] === ea_literal
+        @test value == y
+    end
+    @test Base.invokelatest(ea_initialized, true, 1234)
+    @test !Base.invokelatest(ea_initialized, false, 1234)
+    @test Base.invokelatest(ea_undef, true, 1234) == 1234
+    @test_throws UndefRefError Base.invokelatest(ea_undef, false, 1234)
+    @test Base.invokelatest(ea_returned, false, 1234) == 771
+    @test Base.invokelatest(ea_returned, true, 1234) == 1234
+end
+
 # FIXME: immutable(mutable(...)) case
 let src = code_typed1((Any,Any,Any)) do x, y, z
         xyz = ImmutableXYZ(x, y, z)
