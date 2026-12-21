@@ -318,6 +318,28 @@ let # nested mutable fields handled by EA-backed field forwarding
     @test is_scalar_replaced(src)
 end
 
+# Field forwarding must preserve argument validation, even for a known field.
+let
+    function candidate(f, opts...)
+        code = Any[Expr(:call, identity, Argument(1)),
+                   Expr(:call, f, SSAValue(1), QuoteNode(:x), opts...),
+                   ReturnNode(SSAValue(2))]
+        ir = make_ircode(code; slottypes=Any[Base.RefValue{Any}],
+                         ssavaluetypes=Any[Base.RefValue{Any}, Any, Any])
+        return Compiler.has_ea_forwardable_field_query(ir)
+    end
+    order = QuoteNode(:not_atomic)
+    @test candidate(getfield, true)
+    @test candidate(getfield, order)
+    @test candidate(getfield, order, false)
+    @test candidate(isdefined, order)
+    @test !candidate(getfield, true, order)
+    @test !candidate(getfield, order, 1)
+    @test !candidate(getfield, QuoteNode(:acquire), true)
+    @test !candidate(isdefined, true)
+    @test !candidate(isdefined, order, true)
+end
+
 # Memory length reads alone should skip EA but still count toward the query limit.
 let
     function needs_ea(nlengths, mixed)

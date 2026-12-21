@@ -76,29 +76,25 @@ function try_compute_fieldidx_stmt(ir::Union{IncrementalCompact,IRCode}, stmt::E
     return try_compute_fieldidx(typ, field)
 end
 
-function is_ea_forwardable_field_ordering(@nospecialize(field_ordering))
-    return field_ordering === :unspecified ||
-        (field_ordering isa Const && field_ordering.val === :not_atomic)
+# Forwarding removes the call, including any validation of its optional arguments.
+# Only getfield can take a bounds flag, either alone or after the memory order.
+function valid_field_query_options(ir::Union{IncrementalCompact,IRCode}, stmt::Expr, is_getfield::Bool)
+    nargs = length(stmt.args)
+    nargs == 3 && return true
+    if is_getfield && nargs == 5
+        argextype_widened(stmt.args[5], ir) === Bool || return false
+    elseif nargs != 4
+        return false
+    end
+    order = argextype(stmt.args[4], ir)
+    is_getfield && nargs == 4 && widenconst(order) === Bool && return true
+    return order isa Const && order.val === :not_atomic
 end
 
 function is_ea_forwardable_field_query(ir::Union{IncrementalCompact,IRCode}, stmt::Expr)
     is_getfield = is_known_call(stmt, getfield, ir)
-    is_isdefined = !is_getfield && is_known_call(stmt, isdefined, ir)
-    (is_getfield || is_isdefined) || return false
-    nargs = length(stmt.args)
-    if is_getfield
-        3 <= nargs <= 5 || return false
-    else
-        3 <= nargs <= 4 || return false
-    end
-    field_ordering = :unspecified
-    if is_getfield && nargs == 5
-        field_ordering = argextype(stmt.args[5], ir)
-    elseif nargs == 4
-        field_ordering = argextype(stmt.args[4], ir)
-        widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
-    end
-    is_ea_forwardable_field_ordering(field_ordering) || return false
+    (is_getfield || is_known_call(stmt, isdefined, ir)) || return false
+    valid_field_query_options(ir, stmt, is_getfield) || return false
     val = stmt.args[2]
     val isa SSAValue || return false
     struct_typ = argextype_widened(val, ir)
@@ -1506,21 +1502,9 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             if length(stmt.args) == 5
                 field_ordering = argextype(stmt.args[5], compact)
             end
-        elseif f === getfield
-            3 <= length(stmt.args) <= 5 || continue
-            if length(stmt.args) == 5
-                field_ordering = argextype(stmt.args[5], compact)
-            elseif length(stmt.args) == 4
-                field_ordering = argextype(stmt.args[4], compact)
-                widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
-            end
-        elseif f === isdefined
-            3 <= length(stmt.args) <= 4 || continue
-            is_isdefined = true
-            if length(stmt.args) == 4
-                field_ordering = argextype(stmt.args[4], compact)
-                widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
-            end
+        elseif f === getfield || f === isdefined
+            valid_field_query_options(compact, stmt, f === getfield) || continue
+            is_isdefined = f === isdefined
         elseif f === Core.finalizer
             3 <= length(stmt.args) <= 5 || continue
             info = compact[SSAValue(idx)][:info]
