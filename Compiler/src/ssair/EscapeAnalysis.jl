@@ -23,10 +23,10 @@ using Base: # Base definitions
     !, !==, %, &, *, +, -, :, <, <<, =>, >,
     @__MODULE__, @assert, @eval, @goto, @inbounds, @inline, @isdefined, @label, @noinline,
     @nospecialize, @specialize,
-    BitSet, IdDict, IdSet, Pair, UnitRange, Vector, _bits_findnext, append!, copy!, empty!,
+    BitSet, IdDict, IdSet, Pair, UnitRange, Vector, _bits_findnext, append!, empty!,
     enumerate, error, fill!, first, get, hasintersect, haskey, isassigned, isexpr,
-    last, length, max, min, missing, objectid, only, println, push!, pushfirst!, resize!, sizehint!,
-    |, ⊻, ∉, ≠, ≤, ≥, ⊆, ⊇, ⊈
+    last, length, max, min, missing, objectid, only, println, push!, pushfirst!, resize!,
+    |, >>>, ⊻, ∉, ≠, ≤, ≥, ⊆, ⊇, ⊈
 using ..Compiler: # Compiler specific definitions
     @show,
     Compiler, HandlerInfo, IRCode, IR_FLAG_NOTHROW, NewNodeInfo, SimpleHandler,
@@ -614,23 +614,86 @@ x::MemoryInfo ⊔ₘꜝ y::MemoryInfo = begin
 end
 x::MemoryInfo ⊔ₘ y::MemoryInfo = (@nospecialize; first(copy(x) ⊔ₘꜝ y))
 
-const EscapeTable = IdDict{Int,EscapeInfo}
-
-struct BlockEscapeState{Sealed#=::Bool=#}
-    escapes::EscapeTable
-    nargs::Int
-    nstmts::Int
+# A sparse persistent table over the dense index range 0:nargs+nstmts.
+# A block takes a snapshot by retaining the root. A write replaces only the
+# path to its leaf. EscapeInfo (including its mutable fields) is read-only
+# once stored, so analyzing one successor cannot modify another's input.
+#
+# The leaves form a union-find forest local to this snapshot. Only roots
+# store escape information. Other members store the index of their parent.
+struct EscapeRoot
+    rank::Int
+    info::EscapeInfo
 end
-BlockEscapeState(nargs::Int, nstmts::Int) = BlockEscapeState{false}(EscapeTable(), nargs, nstmts)
+
+struct EscapeNode
+    left::Union{Nothing,EscapeNode,EscapeRoot,Int}
+    right::Union{Nothing,EscapeNode,EscapeRoot,Int}
+end
+const EscapeTable = Union{Nothing,EscapeNode,EscapeRoot,Int}
+
+mutable struct BlockEscapeState{Sealed}
+    escapes::EscapeTable
+    const nargs::Int
+    const nstmts::Int
+end
+BlockEscapeState(nargs::Int, nstmts::Int) = BlockEscapeState{false}(nothing, nargs, nstmts)
 BlockEscapeState{Sealed}(bbstate::BlockEscapeState) where Sealed =
     BlockEscapeState{Sealed}(bbstate.escapes, bbstate.nargs, bbstate.nstmts)
+copy(bbstate::BlockEscapeState{Sealed}) where Sealed = BlockEscapeState{Sealed}(bbstate)
 
-function getindex(bbstate::BlockEscapeState{Sealed}, @nospecialize(x)) where Sealed
+function getentry(state::BlockEscapeState, idx::Int)
+    lo, hi = 0, state.nargs + state.nstmts
+    @assert lo ≤ idx ≤ hi
+    node = state.escapes
+    while node isa EscapeNode
+        mid = (lo + hi) >>> 1
+        if idx ≤ mid
+            node, hi = node.left, mid
+        else
+            node, lo = node.right, mid + 1
+        end
+    end
+    return node
+end
+
+function setentry(node::EscapeTable, lo::Int, hi::Int, idx::Int, entry::Union{Int,EscapeRoot})
+    lo == hi && return entry
+    left, right = node === nothing ? (nothing, nothing) :
+        ((node::EscapeNode).left, node.right)
+    mid = (lo + hi) >>> 1
+    if idx ≤ mid
+        return EscapeNode(setentry(left, lo, mid, idx, entry), right)
+    else
+        return EscapeNode(left, setentry(right, mid+1, hi, idx, entry))
+    end
+end
+function setentry!(state::BlockEscapeState{false}, idx::Int, entry::Union{Int,EscapeRoot})
+    @assert 0 ≤ idx ≤ state.nargs + state.nstmts
+    state.escapes = setentry(state.escapes, 0, state.nargs + state.nstmts, idx, entry)
+    return nothing
+end
+
+# Union by rank bounds the depth without path compression, which would
+# require copying paths in the persistent table even for read-only queries.
+function escape_root(state::BlockEscapeState, idx::Int)
+    entry = getentry(state, idx)
+    while entry isa Int
+        idx = entry
+        entry = getentry(state, idx)
+    end
+    return idx, entry
+end
+
+function getindex(bbstate::BlockEscapeState, @nospecialize(x))
     xidx = iridx(x, bbstate)
     return xidx === nothing ? nothing : bbstate[xidx]
 end
-getindex(bbstate::BlockEscapeState{Sealed}, xidx::Int) where Sealed =
-    get(bbstate.escapes, xidx, xidx ≤ bbstate.nargs ? ArgEscape() : Sealed ? nothing : ⊥)
+function getindex(state::BlockEscapeState{Sealed}, idx::Int) where Sealed
+    root, entry = escape_root(state, idx)
+    entry === nothing || return entry.info
+    return 1 ≤ root ≤ state.nargs ? ArgEscape() : Sealed ? nothing : ⊥
+end
 function setindex!(bbstate::BlockEscapeState, xinfo::EscapeInfo, @nospecialize(x))
     xidx = iridx(x, bbstate)
     if xidx !== nothing
@@ -638,18 +701,23 @@ function setindex!(bbstate::BlockEscapeState, xinfo::EscapeInfo, @nospecialize(x
     end
     return bbstate
 end
-function setindex!(bbstate::BlockEscapeState{Sealed}, xinfo::EscapeInfo, xidx::Int) where Sealed
+function setindex!(state::BlockEscapeState{Sealed}, info::EscapeInfo, idx::Int) where Sealed
     Sealed && error("This BlockEscapeState is sealed")
-    return bbstate.escapes[xidx] = xinfo
-end
-function copy(bbstate::BlockEscapeState{Sealed}) where Sealed
-    escapes = EscapeTable()
-    sizehint!(escapes, length(bbstate.escapes))
-    for (i, x) in bbstate.escapes
-        escapes[i] = copy(x)
+    root, entry = escape_root(state, idx)
+    if entry === nothing
+        setentry!(state, root, EscapeRoot(0, info))
+    elseif entry.info !== info
+        setentry!(state, root, EscapeRoot(entry.rank, info))
     end
-    return BlockEscapeState{Sealed}(escapes, bbstate.nargs, bbstate.nstmts)
+    return info
 end
+
+# Compare snapshots structurally. The dataflow join below compares alias
+# relations independently of which root each predecessor chose.
+x::EscapeRoot == y::EscapeRoot = x.rank == y.rank && x.info == y.info
+x::EscapeNode == y::EscapeNode = x === y || (x.left == y.left && x.right == y.right)
+hash(x::EscapeRoot, h::UInt) = hash(x.info, hash(x.rank, h))
+hash(x::EscapeNode, h::UInt) = hash(x.left, hash(x.right, h))
 function (bbstate1::BlockEscapeState{Sealed1} == bbstate2::BlockEscapeState{Sealed2}) where {Sealed1,Sealed2}
     return Sealed1 == Sealed2 &&
            bbstate1.escapes == bbstate2.escapes &&
@@ -814,7 +882,6 @@ struct AnalysisState{GetEscapeCache}
     currstate::BlockEscapeState{false}                 # the state currently being analyzed
     changes::Changes                                   # changes made at the current statement
     visited::BitSet
-    equalized_roots::BitSet
     handler_info::Union{Nothing,HandlerInfo{SimpleHandler}}
 end
 function AnalysisState(ir::IRCode, nargs::Int, get_escape_cache)
@@ -845,13 +912,14 @@ function AnalysisState(ir::IRCode, nargs::Int, get_escape_cache)
     ssamemoryinfo = IdDict{Int,Any}()
     changes = Changes()
     visited = BitSet()
-    equalized_roots = BitSet()
     handler_info = compute_trycatch(ir)
     return AnalysisState(ir, nargs, nstmts, new_nodes_map,
         bbescapes, aliasset, get_escape_cache, retescape, ssamemoryinfo,
-        currstate, changes, visited, equalized_roots, handler_info)
+        currstate, changes, visited, handler_info)
 end
 
+# Enumeration is method-wide. When emitting changes, consult the current
+# block instead so an alias discovered on another path is still recorded.
 function getaliases(astate::AnalysisState, x::AnalyzableIRElement)
     aliases = getaliases(astate, iridx(x, astate.nargs, astate.nstmts))
     aliases === nothing && return nothing
@@ -876,10 +944,11 @@ end
 end
 
 isaliased(astate::AnalysisState, x::AnalyzableIRElement, y::AnalyzableIRElement) =
-    isaliased(astate.aliasset, astate.nargs, astate.nstmts, x, y)
+    isaliased(astate, iridx(x, astate.currstate), iridx(y, astate.currstate))
 isaliased(aliasset::AliasSet, nargs::Int, nstmts::Int, x::AnalyzableIRElement, y::AnalyzableIRElement) =
     isaliased(aliasset, iridx(x, nargs, nstmts), iridx(y, nargs, nstmts))
-isaliased(astate::AnalysisState, xidx::Int, yidx::Int) = isaliased(astate.aliasset, xidx, yidx)
+isaliased(astate::AnalysisState, xidx::Int, yidx::Int) =
+    first(escape_root(astate.currstate, xidx)) == first(escape_root(astate.currstate, yidx))
 isaliased(aliasset::AliasSet, xidx::Int, yidx::Int) =
     find_alias_root!(aliasset, xidx) == find_alias_root!(aliasset, yidx)
 
@@ -931,6 +1000,7 @@ function analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache)
     W.offset = 0 # for _bits_findnext
     astate = AnalysisState(ir, nargs, get_escape_cache)
     (; new_nodes_map, currstate) = astate
+    last_return = nothing
 
     while true
         local nextbb::Int, nextcurrbb::Int
@@ -1007,7 +1077,10 @@ function analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache)
                     if length(bbs) == 1 # see the constructor of `AnalysisState`
                         @assert astate.retescape === currstate # `astate.retescape` has been updated in-place
                     else
-                        propagate_ret_state!(astate, currstate)
+                        # The return summary only grows. Unchanged subtrees of the
+                        # previous exit have already been merged into it.
+                        propagate_bbstate!(astate, astate.retescape, currstate, last_return)
+                        last_return = currstate.escapes
                     end
                     if isdefined(stmt, :val)
                         # Accumulate the escape information of the return value
@@ -1017,10 +1090,7 @@ function analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache)
                             astate.retescape[0] = ⊤
                         elseif retval isa SSAValue || retval isa Argument
                             retinfo = currstate[retval]
-                            newrinfo, changed = astate.retescape[0] ⊔ₑꜝ retinfo
-                            if changed
-                                astate.retescape[0] = newrinfo
-                            end
+                            astate.retescape[0] = astate.retescape[0] ⊔ₑ retinfo
                         end
                     end
                     @goto next_bb
@@ -1086,9 +1156,9 @@ function analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache)
                 nextcurrstate = astate.bbescapes[nextcurrbb]
                 if nextcurrstate isa Bool
                     @assert nextcurrstate === false
-                    empty!(currstate.escapes) # initialize the state
+                    currstate.escapes = nothing
                 else
-                    copy!(currstate.escapes, nextcurrstate.escapes) # overwrite the state
+                    currstate.escapes = nextcurrstate.escapes
                 end
             else
                 # propagate the current state to the next block directly
@@ -1130,7 +1200,7 @@ function propagate_bbstate!(astate::AnalysisState, currstate::BlockEscapeState, 
         bbescapes[nextbbidx] = copy(currstate)
         return true
     else
-        return propagate_bbstate!(nextstate, currstate)
+        return propagate_bbstate!(astate, nextstate, currstate, nextstate.escapes)
     end
 end
 
@@ -1139,30 +1209,45 @@ is_stmt_escape_free(@nospecialize(stmt)) =
     stmt === nothing || stmt isa GotoNode || stmt isa Core.GotoIfNot ||
     stmt isa EnterNode || isexpr(stmt, :leave)
 
-function propagate_bbstate!(nextstate::BlockEscapeState, currstate::BlockEscapeState)
-    anychanged = false
-    length(currstate.escapes) > length(nextstate.escapes) &&
-        sizehint!(nextstate.escapes, length(currstate.escapes))
-    for (idx, newinfo) in currstate.escapes
-        if haskey(nextstate.escapes, idx)
-            oldinfo = nextstate.escapes[idx]
-            newnewinfo, changed = oldinfo ⊔ₑꜝ newinfo
-            if changed
-                nextstate.escapes[idx] = newnewinfo
-                anychanged |= true
-            end
-        else
-            nextstate.escapes[idx] = copy(newinfo)
-            anychanged |= true
-        end
-    end
-    return anychanged
+# Only visit the parts of the incoming state that differ from a snapshot
+# already included in the destination. Merge links as equivalences, since
+# different incoming paths can choose different representatives.
+function propagate_bbstate!(astate::AnalysisState, dest::BlockEscapeState, src::BlockEscapeState,
+                            previous::EscapeTable)
+    return merge_entries!(astate, dest, src.escapes, previous, 0, src.nargs + src.nstmts)
 end
-
-propagate_ret_state!(astate::AnalysisState, currstate::BlockEscapeState) =
-    propagate_bbstate!(astate.retescape, currstate)
-
-# COMBAK Is the separation of "apply" and "add" changes necessary?
+function merge_entries!(astate::AnalysisState, dest::BlockEscapeState, node::EscapeTable,
+                        previous::EscapeTable, lo::Int, hi::Int)
+    (node === nothing || node === previous) && return false
+    if node isa EscapeNode
+        mid = (lo + hi) >>> 1
+        left = previous === nothing ? nothing : (previous::EscapeNode).left
+        right = previous === nothing ? nothing : (previous::EscapeNode).right
+        changed = merge_entries!(astate, dest, node.left, left, lo, mid)
+        return merge_entries!(astate, dest, node.right, right, mid+1, hi) | changed
+    elseif node isa Int
+        return merge_alias!(astate, dest, lo, node)
+    else
+        old, incoming = dest[lo], (node::EscapeRoot).info
+        if incoming ⊑ₑ old
+            # Even if the object itself cannot widen, this edge can bring
+            # new fields into a group whose contents are already unknown.
+            if old.ObjectInfo === ⊤ₒ && incoming.ObjectInfo isa HasIndexableFields
+                before = dest.escapes
+                merge_unknown_fields!(astate, dest, lo, incoming.ObjectInfo)
+                return dest.escapes !== before
+            end
+            return false
+        end
+        joined = join_escapes(old, incoming)
+        dest[lo] = joined
+        if joined.ObjectInfo === ⊤ₒ
+            merge_unknown_fields!(astate, dest, lo, old.ObjectInfo)
+            merge_unknown_fields!(astate, dest, lo, incoming.ObjectInfo)
+        end
+        return true
+    end
+end
 
 # Apply
 # =====
@@ -1205,11 +1290,9 @@ function get_catch_handler(astate::AnalysisState, pc::Int)
     return nothing
 end
 
-# apply changes, equalize updated escape information across the aliases sets,
-# and also return a new escape state for the exception handler block
-# if the current statement is inside a `try` block
+# Apply changes to the current alias roots and return the exception
+# handler's state if the current statement is inside a `try` block.
 function apply_changes!(astate::AnalysisState, pc::Int)
-    @assert isempty(astate.equalized_roots) "`astate.equalized_roots` should be empty"
     nothrow = is_nothrow(astate.ir, pc)
     curr_hand = get_catch_handler(astate, pc)
     for change in astate.changes
@@ -1240,8 +1323,6 @@ function apply_changes!(astate::AnalysisState, pc::Int)
             apply_alias_change!(astate, change::AliasChange)
         end
     end
-    equalize_aliased_escapes!(astate)
-    empty!(astate.equalized_roots)
     if !nothrow && curr_hand !== nothing
         return make_exc_state(astate, curr_hand.enter_idx)
     else
@@ -1276,27 +1357,25 @@ function make_exc_state(astate::AnalysisState, enter_idx::Int)
         else
             continue
         end
-        aliases = getaliases(astate, xidx)
-        if aliases !== nothing
-            for aidx in aliases
-                excstate[aidx] = ⊤
-            end
-        else
-            excstate[xidx] = ⊤
-        end
+        escape_all!(astate, excstate, xidx)
     end
     return excstate, enter_node.catch_dest
 end
 
 function apply_all_escape_change!(astate::AnalysisState, change::AllEscapeChange)
     (; xidx) = change
-    oldinfo = astate.currstate[xidx]
-    newnewinfo, changed = oldinfo ⊔ₑꜝ ⊤
-    if changed
-        astate.currstate[xidx] = newnewinfo
-        record_equalized_root!(astate, xidx)
-    end
-    nothing
+    escape_all!(astate, astate.currstate, xidx)
+    return nothing
+end
+
+# A preceding change at this statement may have introduced new aliases
+# since the analysis queued the escape of the object's original fields.
+function escape_all!(astate::AnalysisState, state::BlockEscapeState, idx::Int)
+    old = state[idx]
+    old === ⊤ && return nothing
+    state[idx] = ⊤
+    merge_unknown_fields!(astate, state, idx, old.ObjectInfo)
+    return nothing
 end
 
 function apply_return_escape_change!(astate::AnalysisState, change::ReturnEscapeChange)
@@ -1305,7 +1384,6 @@ function apply_return_escape_change!(astate::AnalysisState, change::ReturnEscape
     (; ReturnEscape) = xinfo
     if !ReturnEscape
         astate.currstate[xidx] = EscapeInfo(xinfo; ReturnEscape=true)
-        record_equalized_root!(astate, xidx)
     end
 end
 
@@ -1315,19 +1393,28 @@ function apply_thrown_escape_change!(astate::AnalysisState, change::ThrownEscape
     (; ThrownEscape) = xinfo
     if !ThrownEscape
         astate.currstate[xidx] = EscapeInfo(xinfo; ThrownEscape=true)
-        record_equalized_root!(astate, xidx)
     end
 end
 
-# COMBAK support weak update
 function apply_object_info_change!(astate::AnalysisState, change::ObjectInfoChange)
     (; xidx, ObjectInfo) = change
     # A loop can revisit a definition after the object escaped on a backedge.
     # A strong field update must not turn an all-escape state into a local object.
     xinfo = astate.currstate[xidx]
-    xinfo === ⊤ && return nothing
+    _, entry = escape_root(astate.currstate, xidx)
+    aliased = entry !== nothing && entry.rank > 0
+    if xinfo === ⊤ || (aliased && xinfo.ObjectInfo === ⊤ₒ)
+        merge_unknown_fields!(astate, astate.currstate, xidx, ObjectInfo)
+        return nothing
+    end
+    # A store through a possible alias cannot kill the other members' fields.
+    if aliased
+        ObjectInfo = xinfo.ObjectInfo ⊔ₒ ObjectInfo
+    end
     astate.currstate[xidx] = EscapeInfo(xinfo; ObjectInfo)
-    record_equalized_root!(astate, xidx)
+    if ObjectInfo === ⊤ₒ
+        merge_unknown_fields!(astate, astate.currstate, xidx, xinfo.ObjectInfo)
+    end
 end
 
 function apply_liveness_change!(astate::AnalysisState, change::LivenessChange, pc::Int)
@@ -1343,44 +1430,77 @@ function apply_liveness_change!(astate::AnalysisState, change::LivenessChange, p
         if pc ∈ Liveness.pcs
             return nothing
         end
-        push!(Liveness.pcs, pc)
+        pcs = push!(copy(Liveness.pcs), pc)
+        astate.currstate[xidx] = EscapeInfo(xinfo; Liveness=PCLiveness(pcs))
     end
-    record_equalized_root!(astate, xidx)
 end
 
 function apply_alias_change!(astate::AnalysisState, change::AliasChange)
-    (; xidx, yidx) = change
-    aliasset = astate.aliasset
-    xroot, yroot = find_alias_root!(aliasset, xidx), find_alias_root!(aliasset, yidx)
-    if xroot ≠ yroot
-        newroot = union_alias_roots!(aliasset, xroot, yroot)
-        record_equalized_root!(astate, newroot)
-    end
-    nothing
+    merge_alias!(astate, astate.currstate, change.xidx, change.yidx)
+    return nothing
 end
 
-function record_equalized_root!(astate::AnalysisState, xidx::Int)
-    xroot, hasalias = getaliasroot!(astate.aliasset, xidx)
-    if hasalias
-        push!(astate.equalized_roots, xroot)
-    end
+# Facts in snapshots can be shared when a join needs no new storage.
+function join_escapes(x::EscapeInfo, y::EscapeInfo)
+    (x === y || x === ⊤ || y === ⊥) && return x
+    (x === ⊥ || y === ⊤) && return y
+    return x ⊔ₑ y
 end
 
-function equalize_aliased_escapes!(astate::AnalysisState)
-    for xroot in astate.equalized_roots
-        equalize_aliased_escapes!(astate, xroot)
+function merge_alias!(astate::AnalysisState, state::BlockEscapeState, xidx::Int, yidx::Int)
+    xr, x = escape_root(state, xidx)
+    yr, y = escape_root(state, yidx)
+    xr == yr && return false
+    xrank = x === nothing ? 0 : x.rank
+    yrank = y === nothing ? 0 : y.rank
+    xinfo = x === nothing ? (xr ≤ state.nargs ? ArgEscape() : ⊥) : x.info
+    yinfo = y === nothing ? (yr ≤ state.nargs ? ArgEscape() : ⊥) : y.info
+    if xrank < yrank
+        xr, yr = yr, xr
+        xrank, yrank = yrank, xrank
+        xinfo, yinfo = yinfo, xinfo
     end
+    # Keep a method-wide index of possible aliases for getaliases and
+    # isaliased. The flow-sensitive facts belong to this block's forest.
+    aliases = astate.aliasset
+    a, b = find_alias_root!(aliases, xr), find_alias_root!(aliases, yr)
+    a == b || union_alias_roots!(aliases, a, b)
+    joined = join_escapes(xinfo, yinfo)
+    setentry!(state, yr, xr)
+    if xrank == yrank || joined !== xinfo
+        rank = xrank == yrank ? xrank + 1 : xrank
+        setentry!(state, xr, EscapeRoot(rank, joined))
+    end
+    if joined.ObjectInfo === ⊤ₒ
+        merge_unknown_fields!(astate, state, xr, xinfo.ObjectInfo)
+        merge_unknown_fields!(astate, state, xr, yinfo.ObjectInfo)
+    end
+    return true
 end
-function equalize_aliased_escapes!(astate::AnalysisState, xroot::Int)
-    aliases = getaliases(astate, xroot)
-    @assert aliases !== nothing "no aliases found"
-    ainfo = ⊥
-    for aidx in aliases
-        ainfo, _ = ainfo ⊔ₑꜝ astate.currstate[aidx]
+
+# Widening a tracked object to unknown contents must not sever the link
+# to the values in its fields. Record those aliases after the union, so
+# even a cyclic field graph makes progress on each recursive merge.
+function merge_unknown_fields!(astate::AnalysisState, state::BlockEscapeState,
+                               root::Int, obj::ObjectInfo)
+    obj isa HasIndexableFields || return nothing
+    for field in obj.fields
+        field isa AliasedMemory || continue
+        traverse_aliased_memory(field) do @nospecialize val
+            if val isa Union{GlobalRef,Core.BindingPartition}
+                escape_all!(astate, state, root)
+            else
+                with_profitable_irval(astate, val) do idx::Int
+                    if state[root] === ⊤
+                        escape_all!(astate, state, idx)
+                    else
+                        merge_alias!(astate, state, root, idx)
+                    end
+                end
+            end
+        end
     end
-    for aidx in aliases
-        astate.currstate[aidx] = ainfo
-    end
+    return nothing
 end
 
 # Add
@@ -1437,19 +1557,10 @@ function _add_thrown_escape_change!(astate::AnalysisState, @nospecialize(x))
 end
 
 function add_object_info_change!(astate::AnalysisState, @nospecialize(x), ObjectInfo::ObjectInfo)
-    @assert isempty(astate.visited) "non-empty visited set"
     with_profitable_irval(astate, x) do xidx::Int
         push!(astate.changes, ObjectInfoChange(xidx, ObjectInfo))
-        if ObjectInfo === ⊤ₒ
-            # The field values might have been analyzed precisely, but now that is no longer possible:
-            # Alias `obj` with its field values so that escape information for `obj` is directly
-            # propagated to the field values.
-            traverse_object_memory(astate, xidx, #=track_visited=#false) do @nospecialize aval
-                _add_alias_change!(astate, xidx, aval)
-            end
-        end
     end
-    empty!(astate.visited)
+    return nothing
 end
 
 function add_liveness_change!(astate::AnalysisState, @nospecialize(x))

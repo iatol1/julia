@@ -132,9 +132,11 @@ and field-content facts instead of type information.
 
 The analysis maintains a current `BlockEscapeState`, applies statement-local
 changes to that state, and propagates the resulting state to successor blocks.
-When a successor already has a state, the incoming state is joined into the
-successor state; changed successors are placed on a basic-block worklist until a
-fixed point is reached.
+A block's entry state is a snapshot of a sparse tree indexed by arguments and
+SSA values. Successors share unchanged subtrees. Updating a fact copies only
+the path to that fact, so the entry state remains available for later visits.
+At control-flow joins, the analysis skips subtrees already included in the
+destination and schedules changed successors on the basic-block worklist.
 
 During analysis, missing SSA entries in a `BlockEscapeState` default to the
 bottom escape information. Once analysis finishes, the returned
@@ -173,9 +175,12 @@ object's memory contents cannot be tracked, the analysis raises the object to
 
 This field analysis is complemented by a method-local alias set. Some IR nodes
 return the same object as an operand, such as `PiNode`, `typeassert`, and some
-ϕ-node patterns. The analysis records such must-alias relationships in a
-disjoint set, and whenever escape information for one member changes, the
-information is equalized across the alias set.
+ϕ-node patterns. Each block state records alias relationships in a disjoint set.
+The root of each group stores a single `EscapeInfo`, including liveness. A union joins
+the two roots' facts once. Different predecessors can choose different roots,
+so a control-flow join merges the relationships as well as the facts. A
+method-wide index keeps track of all possible aliases for `getaliases` and
+`isaliased` queries on the result.
 
 This alias set is also important for mutations through different SSA values that
 can denote the same object:

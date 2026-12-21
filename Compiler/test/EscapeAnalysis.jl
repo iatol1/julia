@@ -222,6 +222,18 @@ end
 end
 
 @testset "builtins" begin
+    # A use without an escape still makes the argument live at the call.
+    let result = code_escapes((Any,)) do x
+            Core.donotdelete(x)
+            return nothing
+        end
+        i = only(findall(iscall((result.ir, Core.donotdelete)), result.ir.stmts.stmt))
+        info = result[Argument(2)]
+        @test has_arg_escape(info)
+        @test has_no_escape(ignore_argescape(info))
+        @test i in info.Liveness
+    end
+
     let # throw
         r = code_escapes((Any,)) do a
             throw(a)
@@ -271,6 +283,15 @@ end
         for i in inds
             @test has_return_escape(result[SSAValue(i)])
         end
+    end
+    # Merging a fresh Ref with an argument whose contents are unknown must
+    # preserve the return escape of the fresh Ref's field.
+    for T in (Any, Vector{Int})
+        result = code_escapes((T, Base.RefValue{Any}, Bool)) do x, r, c
+            return ifelse(c, Ref{Any}(x), r)
+        end
+        @test has_return_escape(result[Argument(2)]) # x
+        @test has_return_escape(result[Argument(3)]) # r
     end
     let # ifelse (with constant condition)
         result = code_escapes() do
@@ -2107,6 +2128,38 @@ end
         append!(state.changes, changes)
         EA.apply_changes!(state, pc)
         empty!(state.changes)
+    end
+    # A tracked field must escape even when its destination was already at top.
+    let ir = make_ircode(Any[Expr(:new, Base.RefValue{Any}, Argument(2)), ReturnNode(nothing)];
+                         slottypes=Any[Any, Any], ssavaluetypes=Any[Base.RefValue{Any}, Any])
+        state = EA.AnalysisState(ir, 2, nothing)
+        src = state.currstate
+        dst = copy(src)
+        dst[SSAValue(1)] = EA.⊤
+        fields = EA.HasIndexableFields(EA.MemoryInfo[EA.AliasedMemory(Argument(2), false)])
+        apply!(state, 1, EA.ObjectInfoChange(3, fields))
+        @test EA.propagate_bbstate!(state, dst, src, dst.escapes)
+        @test dst[Argument(2)] === EA.⊤
+        @test !EA.propagate_bbstate!(state, dst, src, dst.escapes)
+        @test !has_all_escape(src[Argument(2)])
+    end
+    # A successor can change liveness and merge groups without mutating its input.
+    let state = EA.AnalysisState(ir, 0, nothing)
+        apply!(state, 1, EA.LivenessChange(1))
+        saved = copy(state.currstate)
+        @test saved.escapes === state.currstate.escapes
+        apply!(state, 2, EA.AliasChange(1, 2), EA.LivenessChange(2))
+        @test 2 ∉ saved[SSAValue(1)].Liveness
+        @test saved[SSAValue(2)] === EA.⊥
+        @test 2 in state.currstate[SSAValue(1)].Liveness
+        # Join the same partition with opposite representatives.
+        EA.merge_alias!(state, saved, 2, 1)
+        @test EA.propagate_bbstate!(state, saved, state.currstate, saved.escapes)
+        @test !EA.propagate_bbstate!(state, saved, state.currstate, saved.escapes)
+        @test all(i -> 2 in saved[SSAValue(i)].Liveness, 1:2)
+        saved[SSAValue(1)] = EA.⊤
+        @test saved[SSAValue(2)] === EA.⊤
+        @test state.currstate[SSAValue(1)] !== EA.⊤
     end
     let state = EA.AnalysisState(ir, 0, nothing)
         apply!(state, 1, EA.AliasChange(1, 2), EA.AliasChange(3, 4), EA.AliasChange(2, 4))
