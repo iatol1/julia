@@ -334,12 +334,13 @@ let
         result = Compiler.EscapeAnalysis.analyze_escapes(ir, 2, Compiler.ea_no_escape_cache)
         @test result.ssamemoryinfo[5] isa Compiler.EscapeAnalysis.ConflictedMemory
         scratch = fill(123, length(ir.stmts) + 3)
-        expected = Compiler.ea_single_users(ir)
-        @test Compiler.ea_single_users(ir, scratch) === scratch
-        @test scratch == expected
-        @test Compiler.ea_single_users(ir, scratch) == expected
-        user = scratch[3]
-        @test Compiler.ea_would_rebox(ir, result, 3, user) == (op === (+) && !twice)
+        users = Compiler.ea_load_users(ir, result, 3, scratch)
+        @test users === scratch
+        @test users == Compiler.ea_load_users(ir, result, 3)
+        user = users[3]
+        @test user == (twice ? (op === (+) ? Compiler.EA_TWO_BOXED_USES : -1) : 6)
+        @test users[5] == -1
+        @test Compiler.ea_would_rebox(ir, result, 3, user) == (op === (+))
         ir[SSAValue(6)][:stmt] = Expr(:call, setfield!, SSAValue(1), 1, SSAValue(3))
         @test Compiler.ea_would_rebox(ir, result, 3, 6)
         push!(ir[SSAValue(6)][:stmt].args, QuoteNode(:not_atomic))
@@ -350,6 +351,46 @@ let
     keep_box(+)
     keep_box(+, true)
     keep_box(===)
+    keep_box(===, true)
+end
+
+# Keep users of widely separated loads distinct.
+let
+    ref = Base.RefValue{Any}
+    code = Any[Expr(:new, ref, Argument(1)), Expr(:call, getfield, SSAValue(1), 1)]
+    append!(code, fill(nothing, 63))
+    push!(code, Expr(:call, getfield, SSAValue(1), 1),
+          Expr(:call, ===, SSAValue(2), SSAValue(2)),
+          Expr(:call, setfield!, SSAValue(1), 1, SSAValue(66)),
+          ReturnNode(SSAValue(1)))
+    types = Any[ref, Any, fill(Nothing, 63)..., Any, Bool, Any, ref]
+    ir = make_ircode(code; slottypes=Any[Int], ssavaluetypes=types)
+    result = Compiler.EscapeAnalysis.analyze_escapes(ir, 1, Compiler.ea_no_escape_cache)
+    users = Compiler.ea_load_users(ir, result, 2)
+    @test length(users) == length(code)
+    @test users[2] == -1
+    @test users[66] == 68
+    Compiler.ea_forward_field_queries(ir, nothing)
+    @test ir[SSAValue(2)][:stmt] === Argument(1)
+    @test Compiler.is_known_call(ir[SSAValue(66)][:stmt], getfield, ir)
+end
+
+# An abstract field can keep a boxed integer. A concrete field or an inline
+# union cannot reuse such a box. Inspect the full forwarding decision.
+let
+    function keep_abstract(T)
+        ref = Base.RefValue{T}
+        code = Any[Expr(:new, ref, Argument(1)),
+                   Expr(:call, getfield, SSAValue(1), 1),
+                   Expr(:call, setfield!, SSAValue(1), 1, SSAValue(2)),
+                   ReturnNode(SSAValue(1))]
+        ir = make_ircode(code; slottypes=Any[Int], ssavaluetypes=Any[ref, T, T, ref])
+        Compiler.ea_forward_field_queries(ir, nothing)
+        return Compiler.is_known_call(ir[SSAValue(2)][:stmt], getfield, ir)
+    end
+    @test keep_abstract(Number)
+    @test !keep_abstract(Int)
+    @test !keep_abstract(Union{Int,Nothing})
 end
 
 # Field forwarding must preserve argument validation, even for a known field.

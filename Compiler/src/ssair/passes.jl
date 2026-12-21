@@ -161,19 +161,90 @@ end
 
 ea_no_escape_cache(@nospecialize(_)) = false
 
-# Build this lazily at the first candidate. The final mutable SROA rewrites
-# may have changed use counts since compaction. Zero means unused and -1
-# means more than one use, including repeated operands of the same statement.
-function ea_single_users(ir::IRCode, scratch::Union{Nothing,Vector{Int}}=nothing)
-    # complete has already checked the compactor's counts and does not
-    # transfer them to the IR. Reuse their storage, never their contents.
+# Only consider abstract slots that actually store pointers. In particular,
+# a non-concrete union may still have inline storage.
+function ea_boxed_field(ir::IRCode, stmt::Expr)
+    typ = argextype_widened(stmt.args[2], ir)
+    typ isa DataType && isconcretetype(typ) && ismutabletype(typ) || return false
+    typ.layout != C_NULL && typ.name.atomicfields == C_NULL || return false
+    field = try_compute_fieldidx_stmt(ir, stmt, typ)
+    field === nothing && return false
+    return ea_boxed_slot(typ, field)
+end
+
+function ea_boxed_slot(@nospecialize(typ), field::Int)
+    return isabstracttype(fieldtype(typ, field)) && DataTypeFieldDesc(typ)[field].isptr
+end
+
+function ea_returned_tuple(ir::IRCode, pc::Int, idx::Int, stmt::Expr)
+    pc < length(ir.stmts) || return false
+    ret = ir[SSAValue(pc+1)][:stmt]
+    ret isa ReturnNode && isdefined(ret, :val) && ret.val === SSAValue(pc) || return false
+    typ = argextype_widened(SSAValue(pc), ir)
+    typ isa DataType && typ <: Tuple || return false
+    for i = 2:length(stmt.args)
+        stmt.args[i] === SSAValue(idx) || continue
+        try_compute_fieldidx(typ, i-1) === nothing && return false
+        fieldtype(typ, i-1) === Any || return false
+    end
+    return true
+end
+
+const EA_TWO_BOXED_USES = -2
+
+# A second appearance alone is insufficient. Both uses need to consume
+# a box. Exclude identity tests, type assertions and intrinsic calls.
+function ea_box_consumer(ir::IRCode, idx::Int, pc::Int)
+    idx < pc <= length(ir.stmts) || return false
+    stmt = ir[SSAValue(pc)][:stmt]
+    isexpr(stmt, :call) || return false
+    args = stmt.args
+    args[1] === SSAValue(idx) && return false
+    f = _global_call_singleton(args[1], ir)
+    if f === setfield!
+        4 <= length(args) <= 5 && args[4] === SSAValue(idx) || return false
+        if length(args) == 5
+            order = argextype(args[5], ir)
+            order isa Const && order.val === :not_atomic || return false
+        end
+        return ea_boxed_field(ir, stmt)
+    elseif f === tuple
+        return ea_returned_tuple(ir, pc, idx, stmt)
+    end
+    return length(args) == 3 && f !== nothing && !(f isa Union{Builtin,IntrinsicFunction})
+end
+
+# After complete and the last mutable SROA rewrite the compactor's counts
+# are dead and may be stale. Reuse the storage and recount current users.
+# A positive entry identifies one user, 0 means unused, -1 ignores a slot,
+# and EA_TWO_BOXED_USES means that both operand positions require boxes.
+function ea_load_users(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, first_load::Int,
+                       scratch::Union{Nothing,Vector{Int}}=nothing)
     n = length(ir.stmts)
-    users = scratch === nothing ? fill(0, n) : fill!(resize!(scratch, n), 0)
-    for pc = 1:length(ir.stmts)
+    users = scratch === nothing ? fill(-1, n) : fill!(resize!(scratch, n), -1)
+    users[first_load] = 0
+    for (idx, val) in eresult.ssamemoryinfo
+        first_load < idx <= n && val isa Union{Argument,SSAValue} || continue
+        typ = ir[SSAValue(idx)][:type]
+        typ isa DataType && isabstracttype(typ) && (users[idx] = 0)
+    end
+    # Include loop phis before the load and pending uses of main-stream values.
+    for pc = 1:(n + length(ir.new_nodes))
         for ref in userefs(ir[SSAValue(pc)][:stmt])
             val = ref[]
-            val isa SSAValue || continue
-            users[val.id] = users[val.id] == 0 ? pc : -1
+            val isa SSAValue && first_load <= val.id <= n || continue
+            idx = val.id
+            user = users[idx]
+            user == -1 && continue
+            if pc > n
+                users[idx] = -1
+            elseif user == 0
+                users[idx] = pc
+            elseif user > 0 && ea_box_consumer(ir, idx, user) && ea_box_consumer(ir, idx, pc)
+                users[idx] = EA_TWO_BOXED_USES
+            else
+                users[idx] = -1
+            end
         end
     end
     return users
@@ -185,40 +256,48 @@ function ea_same_boxed_field(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, a
     x, y = a.args[2], b.args[2]
     x isa SSAValue && y isa SSAValue || return false
     typ = argextype_widened(x, ir)
-    isconcretetype(typ) && typ === argextype_widened(y, ir) || return false
+    typ isa DataType && isconcretetype(typ) && typ.layout != C_NULL || return false
+    typ === argextype_widened(y, ir) || return false
     field = try_compute_fieldidx_stmt(ir, a, typ)
     field === nothing && return false
     field === try_compute_fieldidx_stmt(ir, b, typ) || return false
-    return fieldtype(typ, field) === Any && EscapeAnalysis.isaliased(eresult, x, y)
+    return ea_boxed_slot(typ, field) && EscapeAnalysis.isaliased(eresult, x, y)
 end
 
-function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, user::Int)
-    user > idx || return false
-    user <= last(ir.cfg.blocks[block_for_inst(ir.cfg, idx)].stmts) || return false
-    use = ir[SSAValue(user)][:stmt]
-    isexpr(use, :call) || return false
-    load = ir[SSAValue(idx)][:stmt]::Expr
-    args = use.args
-    # Storing a boxed value back into the same field can reuse its box.
-    if 4 <= length(args) <= 5 && args[4] === SSAValue(idx) && is_known_call(use, setfield!, ir)
-        if length(args) == 5
-            order = argextype(args[5], ir)
-            order isa Const && order.val === :not_atomic || return false
-        end
-        return ea_same_boxed_field(ir, eresult, load, use)
-    end
-    # A generic binary call still needs boxed operands when a second
-    # load from the same field has conflicting reaching definitions.
-    length(args) == 3 || return false
-    args[2] === SSAValue(idx) || args[3] === SSAValue(idx) || return false
-    other = args[2] === SSAValue(idx) ? args[3] : args[2]
+function ea_unresolved_peer(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, load::Expr, @nospecialize(other))
     other isa SSAValue && ir[other][:type] === Any || return false
-    get(eresult.ssamemoryinfo, other.id, nothing) isa EscapeAnalysis.ConflictedMemory || return false
+    info = get(eresult.ssamemoryinfo, other.id, nothing)
+    info isa Union{EscapeAnalysis.ConflictedMemory,EscapeAnalysis.UnknownMemory} || return false
     other_load = ir[other][:stmt]
     is_known_call(other_load, getfield, ir) || return false
     valid_field_query_options(ir, other_load, true) || return false
-    _global_call_singleton(args[1], ir) isa Union{Builtin,IntrinsicFunction} && return false
     return ea_same_boxed_field(ir, eresult, load, other_load)
+end
+
+function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, user::Int)
+    load = ir[SSAValue(idx)][:stmt]::Expr
+    user == EA_TWO_BOXED_USES && return isempty(ir.new_nodes) && ea_boxed_field(ir, load)
+    user > idx || return false
+    use = ir[SSAValue(user)][:stmt]
+    isexpr(use, :call) || return false
+    args = use.args
+    if is_known_call(use, tuple, ir)
+        ea_returned_tuple(ir, user, idx, use) || return false
+        for j = 2:length(args)
+            ea_unresolved_peer(ir, eresult, load, args[j]) && return true
+        end
+        return false
+    end
+    isempty(ir.new_nodes) || return false
+    user <= last(ir.cfg.blocks[block_for_inst(ir.cfg, idx)].stmts) || return false
+    if is_known_call(use, setfield!, ir)
+        return ea_box_consumer(ir, idx, user) && ea_same_boxed_field(ir, eresult, load, use)
+    end
+    length(args) == 3 || return false
+    args[2] === SSAValue(idx) || args[3] === SSAValue(idx) || return false
+    other = args[2] === SSAValue(idx) ? args[3] : args[2]
+    _global_call_singleton(args[1], ir) isa Union{Builtin,IntrinsicFunction} && return false
+    return ea_unresolved_peer(ir, eresult, load, other)
 end
 
 function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningState},
@@ -241,12 +320,11 @@ function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningSt
         replacement = ea_forwarded_load_replacement(val)
         replacement === nothing && continue
         replacement_type = argextype(replacement, ir)
-        # Do not assume a unique use if pending nodes could still refer to this load.
-        if inst[:type] === Any && replacement isa Union{Argument,SSAValue} &&
-                isempty(ir.new_nodes) && is_known_call(stmt, getfield, ir)
+        if inst[:type] isa DataType && isabstracttype(inst[:type]) &&
+                replacement isa Union{Argument,SSAValue} && is_known_call(stmt, getfield, ir)
             typ = widenconst(replacement_type)
             if isbitstype(typ) && sizeof(typ) > 1
-                users === nothing && (users = ea_single_users(ir, scratch))
+                users === nothing && (users = ea_load_users(ir, eresult, idx, scratch))
                 ea_would_rebox(ir, eresult, idx, users[idx]) && continue
             end
         end
