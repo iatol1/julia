@@ -412,6 +412,67 @@ let
     @test is_scalar_replaced(src)
 end
 
+# Scalar consumers can still use the forwarded value. If a write through
+# an alias keeps the original box live, share the pre-write snapshot.
+let
+    src = code_typed1((Int, Bool)) do x, b
+        v = Ref(Ref{Any}(x))[][]
+        return b ? (2v + 3v + 4(v::Int))::Int : 0
+    end
+    load = only(findall(iscall((src, getfield)), src.code))
+    @test only(findall(x -> x isa GotoIfNot, src.code)) < load
+    @test count(x -> iscall((src, *), x) && x.args[3] === SSAValue(load), src.code) == 2
+    @test any(x -> iscall((src, Core.Intrinsics.mul_int), x) && x.args[3] === Argument(2), src.code)
+    src = code_typed1((Int, Bool)) do x, b
+        r = Ref{Any}(x)
+        a = Ref(r)[]
+        v = a[]
+        r[] = x + 1
+        return b ? (2v + 3v + 4v)::Int + (a[]::Int) : (a[]::Int)
+    end
+    old = findfirst(iscall((src, getfield)), src.code)
+    @test old < only(findall(iscall((src, setfield!)), src.code))
+    @test count(x -> iscall((src, *), x) && x.args[3] === SSAValue(old), src.code) == 3
+end
+
+# An invariant box belongs before the loop, guarded by both loop entry
+# and the body condition. An iteration-dependent box stays in the body.
+let
+    function invariant(x, b, n)
+        v = Ref(Ref{Any}(x))[][]
+        z = 0
+        for i in 1:n
+            b && (z += (2v + 3v + 4v)::Int)
+        end
+        return z
+    end
+    function varying(x, b, n)
+        z = 0
+        for i in 1:n
+            v = Ref(Ref{Any}(x+i))[][]
+            b && (z += (2v + 3v + 4v)::Int)
+        end
+        return z
+    end
+    for f in (invariant, varying)
+        src = code_typed1(f, (Int, Bool, Int))
+        guard = only(findall(x -> x isa GotoIfNot && x.cond === Argument(3), src.code))
+        load = only(findall(iscall((src, getfield)), src.code))
+        @test count(x -> iscall((src, *), x) && x.args[3] === SSAValue(load), src.code) == 3
+        if f === invariant
+            select = only(findall(iscall((src, Core.ifelse)), src.code))
+            @test select < load < guard
+            @test src.ssavaluetypes[select] === Union{Int,Nothing}
+        else
+            @test guard < load
+        end
+        @test f(10000, false, 3) == f(10000, true, 0) == 0
+        @test f(10000, true, 3) == 9 * (30000 + (f === invariant ? 0 : 6))
+        @test f(10000, 1, 0) == 0
+        @test_throws TypeError f(10000, 1, 1)
+    end
+end
+
 # The asserted value and a conflicting load share a returned, boxed tuple.
 let
     src = code_typed1((Int,)) do x
@@ -447,7 +508,9 @@ let
     @test length(users) == length(code)
     @test users[2] == -1
     @test users[66] == 68
-    Compiler.ea_forward_field_queries(ir, nothing)
+    lazydomtree = Compiler.LazyDomtree(ir)
+    Compiler.ea_forward_field_queries(ir, nothing, nothing, lazydomtree)
+    @test !isdefined(lazydomtree, :domtree)
     @test ir[SSAValue(2)][:stmt] === Argument(1)
     @test Compiler.is_known_call(ir[SSAValue(66)][:stmt], getfield, ir)
 end

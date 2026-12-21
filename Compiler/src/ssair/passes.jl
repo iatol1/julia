@@ -150,13 +150,13 @@ function ea_forwarded_load_replacement(@nospecialize(val))
     return nothing
 end
 
-function ea_value_dominates_load(ir::IRCode, domtree::DomTree, idx::Int, @nospecialize(val))
+function ea_value_dominates_load(ir::IRCode, lazydomtree::LazyDomtree, idx::Int, @nospecialize(val))
     val isa SSAValue || return true
     1 ≤ val.id ≤ length(ir.stmts) || return false
     val.id == idx && return false
     valbb = block_for_inst(ir.cfg, val.id)
     idxbb = block_for_inst(ir.cfg, idx)
-    return valbb == idxbb ? val.id < idx : dominates(domtree, valbb, idxbb)
+    return valbb == idxbb ? val.id < idx : dominates(get!(lazydomtree), valbb, idxbb)
 end
 
 ea_no_escape_cache(@nospecialize(_)) = false
@@ -233,17 +233,15 @@ function ea_asserted_tuple(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx
     return ea_tuple_has_peer(ir, eresult, load, use)
 end
 
-# A single predecessor ensures we cannot enter the use block repeatedly
-# (e.g. via a loop backedge) without also executing the original load.
+# A boxed use in the defining block already pays for the box on every
+# path. Otherwise look for a pair of uses guarded by the same branch.
 function ea_boxed_uses(ir::IRCode, idx::Int, first_use::Int, pc::Int)
-    def = block_for_inst(ir.cfg, idx)
-    block_end = last(ir.cfg.blocks[def].stmts)
-    pc <= block_end && return EA_KEEP_BOX
-    if first_use > block_end && ir[SSAValue(block_end)][:stmt] isa GotoIfNot
-        bb = ir.cfg.blocks[block_for_inst(ir.cfg, first_use)]
-        if pc <= last(bb.stmts) && length(bb.preds) == 1 && bb.preds[1] == def
-            return length(ir.stmts) + first_use
-        end
+    blocks = ir.cfg.blocks
+    first_use <= last(blocks[block_for_inst(ir.cfg, idx)].stmts) && return EA_KEEP_BOX
+    bb = blocks[block_for_inst(ir.cfg, first_use)]
+    if pc <= last(bb.stmts) && length(bb.preds) == 1 && bb.preds[1] != 0
+        term = last(blocks[bb.preds[1]].stmts)
+        ir[SSAValue(term)][:stmt] isa GotoIfNot && return length(ir.stmts) + first_use
     end
     return EA_TWO_BOXED_USES
 end
@@ -251,11 +249,9 @@ end
 # After complete and the last mutable SROA rewrite the compactor's counts
 # are dead and may be stale. Reuse the storage and recount current users.
 # Entries in 1:n identify one user, 0 means unused and -1 ignores a slot.
-# If the first two users need boxes in the load's block, a later scalar use
-# cannot undo that cost. For a pair in one conditional successor, remember
-# n + first_use. Keep the original box for exactly two uses, since the owner
-# may still be live. On a third boxed use in that block, record the first
-# use below EA_KEEP_BOX to share the forwarded value in the successor.
+# For a pair in one conditional successor remember n + first_use. Preserve
+# the existing box for exactly two uses. On any further use, record the pair
+# below EA_KEEP_BOX. Scalar uses and other paths can still use the scalar.
 function ea_load_users(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, first_load::Int,
                        scratch::Union{Nothing,Vector{Int}}=nothing)
     n = length(ir.stmts)
@@ -279,13 +275,10 @@ function ea_load_users(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, first_l
                 users[idx] = -1
             elseif user == 0
                 users[idx] = pc
-            elseif user == EA_KEEP_BOX
+            elseif user <= EA_KEEP_BOX
                 continue
-            elseif user > n || user < EA_KEEP_BOX
-                first_use = user > n ? user - n : EA_KEEP_BOX - user
-                bb = ir.cfg.blocks[block_for_inst(ir.cfg, first_use)]
-                users[idx] = pc <= last(bb.stmts) && ea_box_consumer(ir, idx, pc) ?
-                    EA_KEEP_BOX - first_use : -1
+            elseif user > n
+                users[idx] = EA_KEEP_BOX - (user - n)
             elseif user == pc-1 && stmt isa PiNode && ea_asserted_tuple(ir, eresult, idx, pc, stmt)
                 users[idx] = EA_KEEP_BOX
             elseif user > 0 && ea_box_consumer(ir, idx, user) && ea_box_consumer(ir, idx, pc)
@@ -355,28 +348,89 @@ function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::I
     return ea_unresolved_peer(ir, eresult, load, other)
 end
 
+# A returned or published owner can keep the original box available, as can
+# a later unresolved read of the same field. A possible throw alone tells
+# us nothing about whether the owner survives on the normal path.
+function ea_live_box(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, load::Expr)
+    owner = eresult[load.args[2]]
+    owner === nothing && return false
+    (EscapeAnalysis.has_arg_escape(owner) || EscapeAnalysis.has_return_escape(owner)) && return true
+    live = owner.Liveness
+    if live isa EscapeAnalysis.PCLiveness
+        for pc in live.pcs
+            idx < pc <= length(ir.stmts) || continue
+            ea_unresolved_peer(ir, eresult, load, SSAValue(pc)) && return true
+        end
+    end
+    return false
+end
+
+# A loop-invariant load guarded by an invariant Bool can share one box
+# across iterations. Only do this for a single entry and backedge, with
+# both loop entry and the use block on the true edges of their branches.
+function ea_loop_box!(ir::IRCode, lazydomtree::LazyDomtree, value::SSAValue,
+                      header::Int, usebb::Int, @nospecialize(typ))
+    blocks = ir.cfg.blocks
+    preds = blocks[header].preds
+    length(preds) == 2 && header + 1 == usebb || return nothing
+    guard = ir[SSAValue(last(blocks[header].stmts))][:stmt]::GotoIfNot
+    guard.dest != usebb && guard.cond isa Argument || return nothing
+    argextype_widened(guard.cond, ir) === Bool || return nothing
+    entry = header - 1
+    entry > 0 || return nothing
+    back = preds[1] == entry ? preds[2] : preds[2] == entry ? preds[1] : 0
+    back > 0 || return nothing
+    pos = last(blocks[entry].stmts)
+    branch = ir[SSAValue(pos)][:stmt]
+    branch isa GotoIfNot && branch.dest != header || return nothing
+    branch.cond isa Union{Argument,SSAValue} && argextype_widened(branch.cond, ir) === Bool || return nothing
+    ea_value_dominates_load(ir, lazydomtree, pos, value) || return nothing
+    domtree = get!(lazydomtree)
+    dominates(domtree, entry, header) && dominates(domtree, header, back) || return nothing
+    # Keep the conditional value unboxed until the selection. Neither a
+    # zero-trip loop nor a skipped body should allocate the payload.
+    enabled = insert_node!(ir, pos, NewInstruction(Expr(:call, and_int, branch.cond, guard.cond), Bool))
+    choice = Expr(:call, Core.ifelse, enabled, value, nothing)
+    selected = insert_node!(ir, pos, NewInstruction(choice, Union{Nothing,typ}))
+    return pos, selected
+end
+
 # A forwarded scalar would be boxed separately at each dynamic call. An
 # immutable aggregate with one pointer field gives codegen a single boxed
 # value without allocating the aggregate. Use the forwarded snapshot here:
 # rereading the original mutable field after the branch could see a new value.
-function ea_share_box!(ir::IRCode, idx::Int, first_use::Int)
+function ea_share_box!(ir::IRCode, lazydomtree::LazyDomtree, idx::Int, first_use::Int, @nospecialize(typ))
     value = SSAValue(idx)
+    usebb = block_for_inst(ir.cfg, first_use)
+    bb = ir.cfg.blocks[usebb]
+    pred = bb.preds[1]
+    pos, payload = first_use, value
+    if pred != block_for_inst(ir.cfg, idx)
+        site = ea_loop_box!(ir, lazydomtree, value, pred, usebb, typ)
+        site === nothing && return nothing
+        pos, payload = site
+    end
     T = NamedTuple{(:value,),Tuple{Any}}
-    wrapper = insert_node!(ir, first_use, NewInstruction(Expr(:new, T, value), T))
-    boxed = insert_node!(ir, first_use, NewInstruction(Expr(:call, getfield, wrapper, 1), ir[value][:type]))
-    bb = ir.cfg.blocks[block_for_inst(ir.cfg, first_use)]
+    # The immutable wrapper is fully initialized and the field index is valid.
+    new = NewInstruction(Expr(:new, T, payload), T)
+    wrapper = insert_node!(ir, pos, add_flag(new, IR_FLAGS_REMOVABLE | IR_FLAG_NOUB))
+    read = NewInstruction(Expr(:call, getfield, wrapper, 1), payload === value ? ir[value][:type] : Any)
+    boxed = insert_node!(ir, pos, add_flag(read, IR_FLAGS_REMOVABLE | IR_FLAG_CONSISTENT))
     for pc = first_use:last(bb.stmts)
         stmt = ir[SSAValue(pc)][:stmt]
         isexpr(stmt, :call) || continue
         for i = 2:length(stmt.args)
-            stmt.args[i] === value && (stmt.args[i] = boxed)
+            stmt.args[i] === value || continue
+            ea_box_consumer(ir, idx, pc) || break
+            stmt.args[i] = boxed
         end
     end
     return nothing
 end
 
 function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningState},
-                                  scratch::Union{Nothing,Vector{Int}}=nothing)
+                                  scratch::Union{Nothing,Vector{Int}}=nothing,
+                                  lazydomtree::LazyDomtree=LazyDomtree(ir))
     has_ea_forwardable_field_query(ir) || return ir
     get_escape_cache′ = inlining === nothing ? ea_no_escape_cache : get_escape_cache(inlining.interp)
     eresult = EscapeAnalysis.analyze_escapes(ir, length(ir.argtypes), get_escape_cache′)
@@ -384,7 +438,6 @@ function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningSt
     users = nothing
     # Only pre-existing pending uses can invalidate the original use counts.
     no_pending = isempty(ir.new_nodes)
-    domtree = construct_domtree(ir.cfg.blocks)
     for idx = 1:length(ir.stmts)
         inst = ir[SSAValue(idx)]
         stmt = inst[:stmt]
@@ -393,7 +446,7 @@ function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningSt
         loadval = ea_forwarded_load_value(eresult, idx)
         loadval === nothing && continue
         val = loadval.val
-        ea_value_dominates_load(ir, domtree, idx, val) || continue
+        ea_value_dominates_load(ir, lazydomtree, idx, val) || continue
         replacement = ea_forwarded_load_replacement(val)
         replacement === nothing && continue
         replacement_type = argextype(replacement, ir)
@@ -404,8 +457,9 @@ function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningSt
                 users === nothing && (users = ea_load_users(ir, eresult, idx, scratch))
                 user = users[idx]
                 ea_would_rebox(ir, eresult, idx, user, no_pending) && continue
-                if user < EA_KEEP_BOX && no_pending && ea_boxed_field(ir, stmt)
-                    ea_share_box!(ir, idx, EA_KEEP_BOX - user)
+                if user < EA_KEEP_BOX && ea_boxed_field(ir, stmt)
+                    ea_live_box(ir, eresult, idx, stmt) && continue
+                    ea_share_box!(ir, lazydomtree, idx, EA_KEEP_BOX - user, typ)
                 end
             end
         end
@@ -1975,10 +2029,10 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             filter!(x -> ir[SSAValue(x.idx)][:stmt] !== nothing, defuse.uses)
         end
         sroa_mutables!(ir, defuses, used_ssas, lazydomtree, inlining)
-        return ea_forward_field_queries(ir, inlining, compact.used_ssas)
+        return ea_forward_field_queries(ir, inlining, compact.used_ssas, lazydomtree)
     else
         simple_dce!(compact)
-        return ea_forward_field_queries(complete(compact), inlining, compact.used_ssas)
+        return ea_forward_field_queries(complete(compact), inlining, compact.used_ssas, lazydomtree)
     end
 end
 
