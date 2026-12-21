@@ -318,6 +318,31 @@ let # nested mutable fields handled by EA-backed field forwarding
     @test is_scalar_replaced(src)
 end
 
+# Keep a reusable box for a same-field write or a call with a conflicting load.
+# A second use or a builtin consumer is not sufficient to suppress forwarding.
+let
+    function keep_box(op, twice=false)
+        ref = Base.RefValue{Any}
+        code = Any[Expr(:new, ref, Argument(1)), SSAValue(1),
+                   Expr(:call, getfield, SSAValue(2), QuoteNode(:x)),
+                   Expr(:call, setfield!, SSAValue(1), 1, Argument(2)),
+                   Expr(:call, getfield, SSAValue(1), 1),
+                   Expr(:call, op, SSAValue(3), twice ? SSAValue(3) : SSAValue(5)),
+                   ReturnNode(SSAValue(6))]
+        ir = make_ircode(code; slottypes=Any[Int, Int],
+                         ssavaluetypes=Any[ref, ref, Any, Int, Any, Any, Any])
+        result = Compiler.EscapeAnalysis.analyze_escapes(ir, 2, Compiler.ea_no_escape_cache)
+        @test result.ssamemoryinfo[5] isa Compiler.EscapeAnalysis.ConflictedMemory
+        user = Compiler.ea_single_users(ir)[3]
+        @test Compiler.ea_would_rebox(ir, result, 3, user) == (op === (+) && !twice)
+        ir[SSAValue(6)][:stmt] = Expr(:call, setfield!, SSAValue(1), 1, SSAValue(3))
+        @test Compiler.ea_would_rebox(ir, result, 3, 6)
+    end
+    keep_box(+)
+    keep_box(+, true)
+    keep_box(===)
+end
+
 # Field forwarding must preserve argument validation, even for a known field.
 let
     function candidate(f, opts...)

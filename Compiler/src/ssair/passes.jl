@@ -161,11 +161,63 @@ end
 
 ea_no_escape_cache(@nospecialize(_)) = false
 
+# Build this lazily at the first candidate. The final mutable SROA rewrites
+# may have changed use counts since compaction. Zero means unused and -1
+# means more than one use, including repeated operands of the same statement.
+function ea_single_users(ir::IRCode)
+    users = fill(0, length(ir.stmts))
+    for pc = 1:length(ir.stmts)
+        for ref in userefs(ir[SSAValue(pc)][:stmt])
+            val = ref[]
+            val isa SSAValue || continue
+            users[val.id] = users[val.id] == 0 ? pc : -1
+        end
+    end
+    return users
+end
+
+# Alias information is only a profitability hint here. A positive result
+# keeps the original load and never licenses a new substitution.
+function ea_same_boxed_field(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, a::Expr, b::Expr)
+    x, y = a.args[2], b.args[2]
+    x isa SSAValue && y isa SSAValue || return false
+    typ = argextype_widened(x, ir)
+    isconcretetype(typ) && typ === argextype_widened(y, ir) || return false
+    field = try_compute_fieldidx_stmt(ir, a, typ)
+    field === nothing && return false
+    field === try_compute_fieldidx_stmt(ir, b, typ) || return false
+    return fieldtype(typ, field) === Any && EscapeAnalysis.isaliased(eresult, x, y)
+end
+
+function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, user::Int)
+    user > idx || return false
+    user <= last(ir.cfg.blocks[block_for_inst(ir.cfg, idx)].stmts) || return false
+    use = ir[SSAValue(user)][:stmt]
+    isexpr(use, :call) || return false
+    load = ir[SSAValue(idx)][:stmt]::Expr
+    args = use.args
+    # Storing a boxed value back into the same field can reuse its box.
+    if length(args) == 4 && args[4] === SSAValue(idx) && is_known_call(use, setfield!, ir)
+        return ea_same_boxed_field(ir, eresult, load, use)
+    end
+    # A generic binary call still needs boxed operands when a second
+    # load from the same field has conflicting reaching definitions.
+    length(args) == 3 || return false
+    args[2] === SSAValue(idx) || args[3] === SSAValue(idx) || return false
+    other = args[2] === SSAValue(idx) ? args[3] : args[2]
+    other isa SSAValue && ir[other][:type] === Any || return false
+    get(eresult.ssamemoryinfo, other.id, nothing) isa EscapeAnalysis.ConflictedMemory || return false
+    is_known_call(ir[other][:stmt], getfield, ir) || return false
+    _global_call_singleton(args[1], ir) isa Union{Builtin,IntrinsicFunction} && return false
+    return ea_same_boxed_field(ir, eresult, load, ir[other][:stmt])
+end
+
 function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningState})
     has_ea_forwardable_field_query(ir) || return ir
     get_escape_cache′ = inlining === nothing ? ea_no_escape_cache : get_escape_cache(inlining.interp)
     eresult = EscapeAnalysis.analyze_escapes(ir, length(ir.argtypes), get_escape_cache′)
     isempty(eresult.ssamemoryinfo) && return ir
+    users = nothing
     domtree = construct_domtree(ir.cfg.blocks)
     for idx = 1:length(ir.stmts)
         inst = ir[SSAValue(idx)]
@@ -178,7 +230,17 @@ function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningSt
         ea_value_dominates_load(ir, domtree, idx, val) || continue
         replacement = ea_forwarded_load_replacement(val)
         replacement === nothing && continue
-        narrowed = narrow_forwarded_value(replacement, argextype(replacement, ir), inst[:type])
+        replacement_type = argextype(replacement, ir)
+        # Do not assume a unique use if pending nodes could still refer to this load.
+        if inst[:type] === Any && replacement isa Union{Argument,SSAValue} &&
+                isempty(ir.new_nodes) && is_known_call(stmt, getfield, ir)
+            typ = widenconst(replacement_type)
+            if isbitstype(typ) && sizeof(typ) > 1
+                users === nothing && (users = ea_single_users(ir))
+                ea_would_rebox(ir, eresult, idx, users[idx]) && continue
+            end
+        end
+        narrowed = narrow_forwarded_value(replacement, replacement_type, inst[:type])
         if narrowed === nothing
             inst[:stmt] = replacement
         else
