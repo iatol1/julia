@@ -627,12 +627,19 @@ struct EscapeRoot
 end
 
 # Give nodes identity so `===` can skip a shared subtree in constant time.
-# Both links are fixed for the lifetime of the node.
+# Consume two bits per level, visiting children in ascending index order.
 mutable struct EscapeNode
-    const left::Union{Nothing,EscapeNode,EscapeRoot,Int}
-    const right::Union{Nothing,EscapeNode,EscapeRoot,Int}
+    const a::Union{Nothing,EscapeNode,EscapeRoot,Int}
+    const b::Union{Nothing,EscapeNode,EscapeRoot,Int}
+    const c::Union{Nothing,EscapeNode,EscapeRoot,Int}
+    const d::Union{Nothing,EscapeNode,EscapeRoot,Int}
 end
 const EscapeTable = Union{Nothing,EscapeNode,EscapeRoot,Int}
+const EMPTY_NODE = EscapeNode(nothing, nothing, nothing, nothing)
+
+# Shift to the highest pair of bits in the inclusive upper bound.
+# Index zero needs one level even when there are no arguments or statements.
+@inline top_shift(n::Int) = (8*sizeof(Int) - 1 - Base.leading_zeros(n | 1)) & -2
 
 mutable struct BlockEscapeState{Sealed}
     escapes::EscapeTable
@@ -644,36 +651,40 @@ BlockEscapeState{Sealed}(bbstate::BlockEscapeState) where Sealed =
     BlockEscapeState{Sealed}(bbstate.escapes, bbstate.nargs, bbstate.nstmts)
 copy(bbstate::BlockEscapeState{Sealed}) where Sealed = BlockEscapeState{Sealed}(bbstate)
 
+@inline function getchild(node::EscapeNode, slot::Int)
+    slot == 0 && return node.a
+    slot == 1 && return node.b
+    slot == 2 && return node.c
+    return node.d
+end
+
 function getentry(state::BlockEscapeState, idx::Int)
-    lo, hi = 0, state.nargs + state.nstmts
-    @assert lo ≤ idx ≤ hi
+    hi = state.nargs + state.nstmts
+    @assert 0 ≤ idx ≤ hi
     node = state.escapes
+    shift = top_shift(hi)
     while node isa EscapeNode
-        mid = (lo + hi) >>> 1
-        if idx ≤ mid
-            node, hi = node.left, mid
-        else
-            node, lo = node.right, mid + 1
-        end
+        slot = (idx >>> shift) & 3
+        node = getchild(node, slot)
+        shift -= 2
     end
     return node
 end
 
-function setentry(node::EscapeTable, lo::Int, hi::Int, idx::Int, entry::Union{Int,EscapeRoot})
+function setentry(node::EscapeTable, shift::Int, idx::Int, entry::Union{Int,EscapeRoot})
     @nospecialize node
-    lo == hi && return entry
-    left, right = node === nothing ? (nothing, nothing) :
-        ((node::EscapeNode).left, node.right)
-    mid = (lo + hi) >>> 1
-    if idx ≤ mid
-        return EscapeNode(setentry(left, lo, mid, idx, entry), right)
-    else
-        return EscapeNode(left, setentry(right, mid+1, hi, idx, entry))
-    end
+    old = node === nothing ? EMPTY_NODE : (node::EscapeNode)
+    slot = (idx >>> shift) & 3
+    child = shift == 0 ? entry : setentry(getchild(old, slot), shift-2, idx, entry)
+    slot == 0 && return EscapeNode(child, old.b, old.c, old.d)
+    slot == 1 && return EscapeNode(old.a, child, old.c, old.d)
+    slot == 2 && return EscapeNode(old.a, old.b, child, old.d)
+    return EscapeNode(old.a, old.b, old.c, child)
 end
 function setentry!(state::BlockEscapeState{false}, idx::Int, entry::Union{Int,EscapeRoot})
-    @assert 0 ≤ idx ≤ state.nargs + state.nstmts
-    state.escapes = setentry(state.escapes, 0, state.nargs + state.nstmts, idx, entry)
+    hi = state.nargs + state.nstmts
+    @assert 0 ≤ idx ≤ hi
+    state.escapes = setentry(state.escapes, top_shift(hi), idx, entry)
     return nothing
 end
 
@@ -718,9 +729,9 @@ end
 # Compare snapshots structurally. The dataflow join below compares alias
 # relations independently of which root each predecessor chose.
 x::EscapeRoot == y::EscapeRoot = x.rank == y.rank && x.info == y.info
-x::EscapeNode == y::EscapeNode = x === y || (x.left == y.left && x.right == y.right)
+x::EscapeNode == y::EscapeNode = x === y || (x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d)
 hash(x::EscapeRoot, h::UInt) = hash(x.info, hash(x.rank, h))
-hash(x::EscapeNode, h::UInt) = hash(x.left, hash(x.right, h))
+hash(x::EscapeNode, h::UInt) = hash(x.a, hash(x.b, hash(x.c, hash(x.d, h))))
 function (bbstate1::BlockEscapeState{Sealed1} == bbstate2::BlockEscapeState{Sealed2}) where {Sealed1,Sealed2}
     return Sealed1 == Sealed2 &&
            bbstate1.escapes == bbstate2.escapes &&
@@ -1175,6 +1186,17 @@ function analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache)
     return EscapeResult(astate)
 end
 
+# An absent entry is a singleton. An incoming parent link at that index
+# proves the partition grows, regardless of the chosen representatives.
+function has_fresh_link(old::EscapeTable, src::EscapeTable)
+    @nospecialize old src
+    (src === nothing || src === old) && return false
+    src isa EscapeNode || return old === nothing && src isa Int
+    prev = old === nothing ? EMPTY_NODE : (old::EscapeNode)
+    return has_fresh_link(prev.a, src.a) || has_fresh_link(prev.b, src.b) ||
+           has_fresh_link(prev.c, src.c) || has_fresh_link(prev.d, src.d)
+end
+
 function propagate_bbstate!(astate::AnalysisState, currstate::BlockEscapeState, nextbbidx::Int,
                             allow_direct_propagation::Bool=false)
     bbescapes = astate.bbescapes
@@ -1205,6 +1227,18 @@ function propagate_bbstate!(astate::AnalysisState, currstate::BlockEscapeState, 
         bbescapes[nextbbidx] = copy(currstate)
         return true
     else
+        # On a single-predecessor revisit, start from the newer snapshot
+        # to reuse its paths. Only reverse the join when we already know
+        # the destination changes, since the merge then reports changes
+        # relative to the incoming state instead of the old destination.
+        if length(astate.ir.cfg.blocks[nextbbidx].preds) == 1 &&
+                has_fresh_link(nextstate.escapes, currstate.escapes)
+            old = nextstate.escapes
+            nextstate.escapes = currstate.escapes
+            merge_entries!(astate, nextstate, old, currstate.escapes, 0,
+                           top_shift(currstate.nargs + currstate.nstmts))
+            return true
+        end
         return propagate_bbstate!(astate, nextstate, currstate, nextstate.escapes)
     end
 end
@@ -1219,20 +1253,29 @@ is_stmt_escape_free(@nospecialize(stmt)) =
 # different incoming paths can choose different representatives.
 function propagate_bbstate!(astate::AnalysisState, dest::BlockEscapeState, src::BlockEscapeState,
                             previous::EscapeTable)
-    return merge_entries!(astate, dest, src.escapes, previous, 0, src.nargs + src.nstmts)
+    return merge_entries!(astate, dest, src.escapes, previous, 0, top_shift(src.nargs + src.nstmts))
 end
 function merge_entries!(astate::AnalysisState, dest::BlockEscapeState, node::EscapeTable,
-                        previous::EscapeTable, lo::Int, hi::Int)
-    # Recursive calls see all combinations of leaf and internal node types.
-    # Use one calling convention for the two union-typed arguments.
+                        previous::EscapeTable, lo::Int, shift::Int)
+    # Keep a single calling convention across node and leaf types.
     @nospecialize node previous
     (node === nothing || node === previous) && return false
     if node isa EscapeNode
-        mid = (lo + hi) >>> 1
-        left = previous === nothing ? nothing : (previous::EscapeNode).left
-        right = previous === nothing ? nothing : (previous::EscapeNode).right
-        changed = merge_entries!(astate, dest, node.left, left, lo, mid)
-        return merge_entries!(astate, dest, node.right, right, mid+1, hi) | changed
+        old = previous === nothing ? EMPTY_NODE : (previous::EscapeNode)
+        changed = false
+        if node.a !== nothing && node.a !== old.a
+            changed |= merge_entries!(astate, dest, node.a, old.a, lo, shift-2)
+        end
+        if node.b !== nothing && node.b !== old.b
+            changed |= merge_entries!(astate, dest, node.b, old.b, lo | (1 << shift), shift-2)
+        end
+        if node.c !== nothing && node.c !== old.c
+            changed |= merge_entries!(astate, dest, node.c, old.c, lo | (2 << shift), shift-2)
+        end
+        if node.d !== nothing && node.d !== old.d
+            changed |= merge_entries!(astate, dest, node.d, old.d, lo | (3 << shift), shift-2)
+        end
+        return changed
     elseif node isa Int
         return merge_alias!(astate, dest, lo, node)
     else

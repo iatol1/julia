@@ -2120,6 +2120,21 @@ end
     @test y ⊑ₑ copy(y)
 end
 
+# Snapshots spanning a new level must retain both end points after later writes.
+@testset "escape table snapshots" begin
+    EA = EscapeAnalysis
+    for n in (0, 3, 4, 15, 16, 63, 64)
+        state = EA.BlockEscapeState(0, n)
+        for i in 0:n
+            EA.setentry!(state, i, EA.EscapeRoot(i, EA.NoEscape()))
+        end
+        saved = copy(state)
+        state[0] = state[n] = EA.⊤
+        @test all(i -> EA.getentry(saved, i) == EA.EscapeRoot(i, EA.NoEscape()), 0:n)
+        @test state[0] === state[n] === EA.⊤
+    end
+end
+
 # All elements of an alias set share the same escape information, however the set was merged.
 @testset "alias set propagation" begin
     EA = EscapeAnalysis
@@ -2142,6 +2157,18 @@ end
         @test dst[Argument(2)] === EA.⊤
         @test !EA.propagate_bbstate!(state, dst, src, dst.escapes)
         @test !has_all_escape(src[Argument(2)])
+    end
+    # A single-predecessor revisit must retain earlier facts when a new alias arrives.
+    let ir = make_ircode(Any[nothing, nothing, GotoNode(4), ReturnNode(nothing)])
+        state = EA.AnalysisState(ir, 0, nothing)
+        old = copy(state.currstate)
+        old[1] = EA.⊤
+        state.bbescapes[2] = copy(old)
+        EA.merge_alias!(state, state.currstate, 1, 2)
+        @test EA.propagate_bbstate!(state, state.currstate, 2)
+        @test state.bbescapes[2][2] === EA.⊤
+        @test !EA.propagate_bbstate!(state, state.currstate, 2)
+        @test state.currstate[1] === old[2] === EA.⊥
     end
     # A successor can change liveness and merge groups without mutating its input.
     let state = EA.AnalysisState(ir, 0, nothing)
