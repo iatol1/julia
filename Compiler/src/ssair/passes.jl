@@ -113,6 +113,7 @@ const EA_FORWARD_FIELD_QUERY_LIMIT = 32
 
 function has_ea_forwardable_field_query(ir::IRCode)
     nqueries = 0
+    actionable = false
     for idx = 1:length(ir.stmts)
         stmt = ir[SSAValue(idx)][:stmt]
         stmt isa Expr || continue
@@ -122,8 +123,15 @@ function has_ea_forwardable_field_query(ir::IRCode)
         # the current implementation is usually looking at general mutable data
         # structure accesses rather than a small local SROA opportunity.
         nqueries > EA_FORWARD_FIELD_QUERY_LIMIT && return false
+        # EA does not model the length of a GenericMemory as a stored field.
+        # Still count these queries toward the limit in mixed methods.
+        if !actionable
+            actionable = !(is_known_call(stmt, getfield, ir) &&
+                try_compute_field(ir, stmt.args[3]) === :length &&
+                argument_datatypename(argextype_widened(stmt.args[2], ir)) === typename(GenericMemory))
+        end
     end
-    return nqueries > 0
+    return actionable
 end
 
 function ea_forwarded_load_value(eresult::EscapeAnalysis.EscapeResult, idx::Int)

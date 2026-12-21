@@ -318,6 +318,30 @@ let # nested mutable fields handled by EA-backed field forwarding
     @test is_scalar_replaced(src)
 end
 
+# Memory length reads alone should skip EA but still count toward the query limit.
+let
+    function needs_ea(nlengths, mixed)
+        code = Any[Expr(:call, identity, Argument(1)), Expr(:call, identity, Argument(2))]
+        types = Any[Memory{Int}, Base.RefValue{Int}]
+        for _ in 1:nlengths
+            push!(code, Expr(:call, getfield, SSAValue(1), QuoteNode(:length)))
+            push!(types, Int)
+        end
+        if mixed
+            push!(code, Expr(:call, getfield, SSAValue(2), QuoteNode(:x)))
+            push!(types, Int)
+        end
+        push!(code, ReturnNode(nothing))
+        push!(types, Any)
+        ir = make_ircode(code; slottypes=Any[Memory{Int}, Base.RefValue{Int}], ssavaluetypes=types)
+        return Compiler.has_ea_forwardable_field_query(ir)
+    end
+    limit = Compiler.EA_FORWARD_FIELD_QUERY_LIMIT
+    @test !needs_ea(1, false)
+    @test needs_ea(limit - 1, true)
+    @test !needs_ea(limit, true)
+end
+
 # Every possible input must contribute to EA's field facts, including literal
 # objects embedded in IR and mutable children reached through another field.
 const ea_literal = Ref(771)
