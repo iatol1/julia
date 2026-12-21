@@ -626,9 +626,11 @@ struct EscapeRoot
     info::EscapeInfo
 end
 
-struct EscapeNode
-    left::Union{Nothing,EscapeNode,EscapeRoot,Int}
-    right::Union{Nothing,EscapeNode,EscapeRoot,Int}
+# Give nodes identity so `===` can skip a shared subtree in constant time.
+# Both links are fixed for the lifetime of the node.
+mutable struct EscapeNode
+    const left::Union{Nothing,EscapeNode,EscapeRoot,Int}
+    const right::Union{Nothing,EscapeNode,EscapeRoot,Int}
 end
 const EscapeTable = Union{Nothing,EscapeNode,EscapeRoot,Int}
 
@@ -658,6 +660,7 @@ function getentry(state::BlockEscapeState, idx::Int)
 end
 
 function setentry(node::EscapeTable, lo::Int, hi::Int, idx::Int, entry::Union{Int,EscapeRoot})
+    @nospecialize node
     lo == hi && return entry
     left, right = node === nothing ? (nothing, nothing) :
         ((node::EscapeNode).left, node.right)
@@ -863,26 +866,28 @@ function union_alias_roots!(aliasset::AliasSet, xroot::Int, yroot::Int)
     return xroot
 end
 
-struct AnalysisState{GetEscapeCache}
-    ir::IRCode
-    nargs::Int
-    nstmts::Int
-    new_nodes_map::Union{Nothing,IdDict{Int,Vector{Pair{Int,NewNodeInfo}}}}
+# Keep one reference to the analysis state across callbacks and recursive
+# joins. Passing this large record by value can allocate a box at each call.
+mutable struct AnalysisState{GetEscapeCache}
+    const ir::IRCode
+    const nargs::Int
+    const nstmts::Int
+    const new_nodes_map::Union{Nothing,IdDict{Int,Vector{Pair{Int,NewNodeInfo}}}}
     # escape states for each basic block:
     # - `bbescape === false` indicates the state for the block has not been initialized
     # - `bbescape === true` indicates the state for the block is known to be identical to
     #   the state of its single predecessor
-    bbescapes::Vector{Union{Bool,BlockEscapeState{false}}}
-    aliasset::AliasSet
-    get_escape_cache::GetEscapeCache
+    const bbescapes::Vector{Union{Bool,BlockEscapeState{false}}}
+    const aliasset::AliasSet
+    const get_escape_cache::GetEscapeCache
     #= results =#
-    retescape::BlockEscapeState{false}
-    ssamemoryinfo::SSAMemoryInfo
+    const retescape::BlockEscapeState{false}
+    const ssamemoryinfo::SSAMemoryInfo
     #= temporary states =#
-    currstate::BlockEscapeState{false}                 # the state currently being analyzed
-    changes::Changes                                   # changes made at the current statement
-    visited::BitSet
-    handler_info::Union{Nothing,HandlerInfo{SimpleHandler}}
+    const currstate::BlockEscapeState{false}                 # the state currently being analyzed
+    const changes::Changes                                   # changes made at the current statement
+    const visited::BitSet
+    const handler_info::Union{Nothing,HandlerInfo{SimpleHandler}}
 end
 function AnalysisState(ir::IRCode, nargs::Int, get_escape_cache)
     nstmts = length(ir.stmts) + length(ir.new_nodes)
@@ -1218,6 +1223,9 @@ function propagate_bbstate!(astate::AnalysisState, dest::BlockEscapeState, src::
 end
 function merge_entries!(astate::AnalysisState, dest::BlockEscapeState, node::EscapeTable,
                         previous::EscapeTable, lo::Int, hi::Int)
+    # Recursive calls see all combinations of leaf and internal node types.
+    # Use one calling convention for the two union-typed arguments.
+    @nospecialize node previous
     (node === nothing || node === previous) && return false
     if node isa EscapeNode
         mid = (lo + hi) >>> 1
