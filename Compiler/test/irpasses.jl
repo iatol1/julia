@@ -333,7 +333,12 @@ let
                          ssavaluetypes=Any[ref, ref, Any, Int, Any, Any, Any])
         result = Compiler.EscapeAnalysis.analyze_escapes(ir, 2, Compiler.ea_no_escape_cache)
         @test result.ssamemoryinfo[5] isa Compiler.EscapeAnalysis.ConflictedMemory
-        user = Compiler.ea_single_users(ir)[3]
+        scratch = fill(123, length(ir.stmts) + 3)
+        expected = Compiler.ea_single_users(ir)
+        @test Compiler.ea_single_users(ir, scratch) === scratch
+        @test scratch == expected
+        @test Compiler.ea_single_users(ir, scratch) == expected
+        user = scratch[3]
         @test Compiler.ea_would_rebox(ir, result, 3, user) == (op === (+) && !twice)
         ir[SSAValue(6)][:stmt] = Expr(:call, setfield!, SSAValue(1), 1, SSAValue(3))
         @test Compiler.ea_would_rebox(ir, result, 3, 6)

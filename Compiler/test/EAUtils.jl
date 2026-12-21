@@ -53,7 +53,8 @@ Compiler.get_escape_cache(::EscapeAnalyzer) = GetEscapeCache()
 
 # Keep the field queries visible to code_escapes so it can inspect the facts
 # before SROA consumes them. The regular compiler exercises forwarding in irpasses.
-Compiler.ea_forward_field_queries(ir::IRCode, ::Compiler.InliningState{EscapeAnalyzer}) = ir
+Compiler.ea_forward_field_queries(ir::IRCode, ::Compiler.InliningState{EscapeAnalyzer},
+                                  ::Union{Nothing,Vector{Int}}=nothing) = ir
 
 function Compiler.ipo_dataflow_analysis!(interp::EscapeAnalyzer, opt::OptimizationState,
                                          ir::IRCode, caller::InferenceResult)

@@ -164,8 +164,11 @@ ea_no_escape_cache(@nospecialize(_)) = false
 # Build this lazily at the first candidate. The final mutable SROA rewrites
 # may have changed use counts since compaction. Zero means unused and -1
 # means more than one use, including repeated operands of the same statement.
-function ea_single_users(ir::IRCode)
-    users = fill(0, length(ir.stmts))
+function ea_single_users(ir::IRCode, scratch::Union{Nothing,Vector{Int}}=nothing)
+    # complete has already checked the compactor's counts and does not
+    # transfer them to the IR. Reuse their storage, never their contents.
+    n = length(ir.stmts)
+    users = scratch === nothing ? fill(0, n) : fill!(resize!(scratch, n), 0)
     for pc = 1:length(ir.stmts)
         for ref in userefs(ir[SSAValue(pc)][:stmt])
             val = ref[]
@@ -218,7 +221,8 @@ function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::I
     return ea_same_boxed_field(ir, eresult, load, other_load)
 end
 
-function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningState})
+function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningState},
+                                  scratch::Union{Nothing,Vector{Int}}=nothing)
     has_ea_forwardable_field_query(ir) || return ir
     get_escape_cache′ = inlining === nothing ? ea_no_escape_cache : get_escape_cache(inlining.interp)
     eresult = EscapeAnalysis.analyze_escapes(ir, length(ir.argtypes), get_escape_cache′)
@@ -242,7 +246,7 @@ function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningSt
                 isempty(ir.new_nodes) && is_known_call(stmt, getfield, ir)
             typ = widenconst(replacement_type)
             if isbitstype(typ) && sizeof(typ) > 1
-                users === nothing && (users = ea_single_users(ir))
+                users === nothing && (users = ea_single_users(ir, scratch))
                 ea_would_rebox(ir, eresult, idx, users[idx]) && continue
             end
         end
@@ -1812,10 +1816,10 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             filter!(x -> ir[SSAValue(x.idx)][:stmt] !== nothing, defuse.uses)
         end
         sroa_mutables!(ir, defuses, used_ssas, lazydomtree, inlining)
-        return ea_forward_field_queries(ir, inlining)
+        return ea_forward_field_queries(ir, inlining, compact.used_ssas)
     else
         simple_dce!(compact)
-        return ea_forward_field_queries(complete(compact), inlining)
+        return ea_forward_field_queries(complete(compact), inlining, compact.used_ssas)
     end
 end
 
