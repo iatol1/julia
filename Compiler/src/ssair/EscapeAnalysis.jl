@@ -32,7 +32,7 @@ using ..Compiler: # Compiler specific definitions
     Compiler, HandlerInfo, IRCode, IR_FLAG_NOTHROW, NewNodeInfo, SimpleHandler,
     argextype, block_for_inst, compute_trycatch, fieldcount_noerror, gethandler, has_flag,
     intrinsic_nothrow, is_identity_free_argtype, is_meta_expr_head, is_nothrow,
-    isterminator, singleton_type, try_compute_field, try_compute_fieldidx, widenconst
+    isterminator, try_compute_field, try_compute_fieldidx, widenconst
 
 function include(x::String)
     if !isdefined(Base, :end_base_include)
@@ -1571,9 +1571,7 @@ end
 function __add_all_escape_change!(astate::AnalysisState, xidx::Int)
     push!(astate.changes, AllEscapeChange(xidx))
     # Propagate the updated information to the field values of `x`
-    traverse_object_memory(astate, xidx) do @nospecialize aval
-        _add_all_escape_change!(astate, aval)
-    end
+    traverse_object_memory(_add_all_escape_change!, astate, xidx)
 end
 
 function add_return_escape_change!(astate::AnalysisState, @nospecialize(x))
@@ -1586,9 +1584,7 @@ function _add_return_escape_change!(astate::AnalysisState, @nospecialize(x))
         push!(astate.changes, ReturnEscapeChange(xidx))
         push!(astate.changes, LivenessChange(xidx))
         # Propagate the updated information to the field values of `x`
-        traverse_object_memory(astate, xidx) do @nospecialize aval
-            _add_return_escape_change!(astate, aval)
-        end
+        traverse_object_memory(_add_return_escape_change!, astate, xidx)
     end
 end
 
@@ -1601,9 +1597,7 @@ function _add_thrown_escape_change!(astate::AnalysisState, @nospecialize(x))
     with_profitable_irval(astate, x) do xidx::Int
         push!(astate.changes, ThrownEscapeChange(xidx))
         # Propagate the updated information to the field values of `x`
-        traverse_object_memory(astate, xidx) do @nospecialize aval
-            _add_thrown_escape_change!(astate, aval)
-        end
+        traverse_object_memory(_add_thrown_escape_change!, astate, xidx)
     end
 end
 
@@ -1623,9 +1617,7 @@ function _add_liveness_change!(astate::AnalysisState, @nospecialize(x))
     with_profitable_irval(astate, x) do xidx::Int
         push!(astate.changes, LivenessChange(xidx))
         # Propagate the updated information to the field values of `x`
-        traverse_object_memory(astate, xidx) do @nospecialize aval
-            _add_liveness_change!(astate, aval)
-        end
+        traverse_object_memory(_add_liveness_change!, astate, xidx)
     end
 end
 
@@ -1651,6 +1643,8 @@ function with_profitable_irvals(callback, astate::AnalysisState, @nospecialize(x
     nothing
 end
 
+# Pass the analysis state to the callback explicitly, so the common case
+# with no tracked fields does not allocate a closure capturing the state.
 function traverse_object_memory(callback, astate::AnalysisState, xidx::Int,
                                 track_visited::Bool=true)
     (; ObjectInfo) = astate.currstate[xidx]
@@ -1658,7 +1652,9 @@ function traverse_object_memory(callback, astate::AnalysisState, xidx::Int,
         track_visited && push!(astate.visited, xidx) # avoid infinite traversal for cyclic references
         for xfinfo in ObjectInfo.fields
             if xfinfo isa AliasedMemory
-                traverse_aliased_memory(callback, xfinfo)
+                traverse_aliased_memory(xfinfo) do @nospecialize aval
+                    callback(astate, aval)
+                end
             end
         end
     end
@@ -1940,8 +1936,8 @@ function _from_interprocedural!(astate::AnalysisState, retval::SSAValue, @nospec
             push!(astate.changes, LivenessChange(argidx))
         end
         # Propagate the updated information to the field values of `x`
-        traverse_object_memory(astate, argidx) do @nospecialize aval
-            _from_interprocedural!(astate, retval, aval, argescape)
+        traverse_object_memory(astate, argidx) do state, @nospecialize(aval)
+            _from_interprocedural!(state, retval, aval, argescape)
         end
     end
 end
@@ -2013,8 +2009,7 @@ function analyze_gc_preserve!(astate::AnalysisState, _pc::Int, args::Vector{Any}
 end
 
 function analyze_call!(astate::AnalysisState, pc::Int, args::Vector{Any})
-    ft = argextype(first(args), astate.ir)
-    f = singleton_type(ft)
+    f = Compiler._global_call_singleton(first(args), astate.ir)
     if f isa IntrinsicFunction
         if is_nothrow(astate.ir, pc)
             add_liveness_changes!(astate, args, 2)
@@ -2177,7 +2172,8 @@ function analyze_builtin!(::typeof(getfield), astate::AnalysisState, pc::Int, ar
             xfinfo::AliasedMemory
             nothrow |= !xfinfo.maybeundef # refine `nothrow` information if possible
             traverse_aliased_memory(xfinfo) do @nospecialize aval
-                add_choice_edge!(astate, retval, aval)
+                # Reuse the captured pc instead of boxing the local retval.
+                add_choice_edge!(astate, SSAValue(pc), aval)
                 if xfinfo.maybeundef || get(astate.ssamemoryinfo, pc, aval) !== aval
                     astate.ssamemoryinfo[pc] = ConflictedMemory() # TODO CFG-aware load-forwarding facts
                 else
