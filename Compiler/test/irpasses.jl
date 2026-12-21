@@ -329,9 +329,9 @@ let
                    Expr(:call, getfield, SSAValue(1), 1),
                    Expr(:call, op, SSAValue(3), twice ? SSAValue(3) : SSAValue(5)),
                    ReturnNode(SSAValue(6))]
-        ir = make_ircode(code; slottypes=Any[Int, Int],
+        ir = make_ircode(code; slottypes=Any[Int, Int, Core.Const(:not_atomic), Symbol],
                          ssavaluetypes=Any[ref, ref, Any, Int, Any, Any, Any])
-        result = Compiler.EscapeAnalysis.analyze_escapes(ir, 2, Compiler.ea_no_escape_cache)
+        result = Compiler.EscapeAnalysis.analyze_escapes(ir, length(ir.argtypes), Compiler.ea_no_escape_cache)
         @test result.ssamemoryinfo[5] isa Compiler.EscapeAnalysis.ConflictedMemory
         scratch = fill(123, length(ir.stmts) + 3)
         users = Compiler.ea_load_users(ir, result, 3, scratch)
@@ -341,10 +341,16 @@ let
         @test user == (twice ? (op === (+) ? Compiler.EA_TWO_BOXED_USES : -1) : 6)
         @test users[5] == -1
         @test Compiler.ea_would_rebox(ir, result, 3, user) == (op === (+))
-        ir[SSAValue(6)][:stmt] = Expr(:call, setfield!, SSAValue(1), 1, SSAValue(3))
+        ir[SSAValue(6)][:stmt] = Expr(:call, QuoteNode(setfield!), SSAValue(1), 1, SSAValue(3))
         @test Compiler.ea_would_rebox(ir, result, 3, 6)
         push!(ir[SSAValue(6)][:stmt].args, QuoteNode(:not_atomic))
         @test Compiler.ea_would_rebox(ir, result, 3, 6)
+        @test Compiler.ea_box_consumer(ir, 3, 6)
+        @test (@allocated Compiler.ea_box_consumer(ir, 3, 6)) == 0
+        ir[SSAValue(6)][:stmt].args[5] = Argument(3)
+        @test Compiler.ea_would_rebox(ir, result, 3, 6)
+        ir[SSAValue(6)][:stmt].args[5] = Argument(4)
+        @test !Compiler.ea_would_rebox(ir, result, 3, 6)
         ir[SSAValue(6)][:stmt].args[5] = QuoteNode(:release)
         @test !Compiler.ea_would_rebox(ir, result, 3, 6)
     end

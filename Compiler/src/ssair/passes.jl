@@ -203,10 +203,8 @@ function ea_box_consumer(ir::IRCode, idx::Int, pc::Int)
     f = _global_call_singleton(args[1], ir)
     if f === setfield!
         4 <= length(args) <= 5 && args[4] === SSAValue(idx) || return false
-        if length(args) == 5
-            order = argextype(args[5], ir)
-            order isa Const && order.val === :not_atomic || return false
-        end
+        # Resolve literal symbols directly, without constructing a Const.
+        length(args) == 5 && _global_call_singleton(args[5], ir) !== :not_atomic && return false
         return ea_boxed_field(ir, stmt)
     elseif f === tuple
         return ea_returned_tuple(ir, pc, idx, stmt)
