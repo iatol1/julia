@@ -76,6 +76,404 @@ function try_compute_fieldidx_stmt(ir::Union{IncrementalCompact,IRCode}, stmt::E
     return try_compute_fieldidx(typ, field)
 end
 
+# Forwarding removes the call, including any validation of its optional arguments.
+# Only getfield can take a bounds flag, either alone or after the memory order.
+function valid_field_query_options(ir::Union{IncrementalCompact,IRCode}, stmt::Expr, is_getfield::Bool)
+    nargs = length(stmt.args)
+    nargs == 3 && return true
+    if is_getfield && nargs == 5
+        argextype_widened(stmt.args[5], ir) === Bool || return false
+    elseif nargs != 4
+        return false
+    end
+    order = argextype(stmt.args[4], ir)
+    is_getfield && nargs == 4 && widenconst(order) === Bool && return true
+    return order isa Const && order.val === :not_atomic
+end
+
+function is_ea_forwardable_field_query(ir::Union{IncrementalCompact,IRCode}, stmt::Expr)
+    is_getfield = is_known_call(stmt, getfield, ir)
+    (is_getfield || is_known_call(stmt, isdefined, ir)) || return false
+    valid_field_query_options(ir, stmt, is_getfield) || return false
+    val = stmt.args[2]
+    val isa SSAValue || return false
+    struct_typ = argextype_widened(val, ir)
+    struct_typ_name = argument_datatypename(struct_typ)
+    struct_typ_name === nothing && return false
+    struct_typ_name === typename(Array) && return false
+    struct_typ_name.atomicfields == C_NULL || return false
+    return ismutabletypename(struct_typ_name)
+end
+
+const EA_FORWARD_FIELD_QUERY_LIMIT = 32
+
+function has_ea_forwardable_field_query(ir::IRCode)
+    nqueries = 0
+    actionable = false
+    for idx = 1:length(ir.stmts)
+        stmt = ir[SSAValue(idx)][:stmt]
+        stmt isa Expr || continue
+        is_ea_forwardable_field_query(ir, stmt) || continue
+        nqueries += 1
+        # This consumer runs whole-method EA. If many residual field queries remain,
+        # the current implementation is usually looking at general mutable data
+        # structure accesses rather than a small local SROA opportunity.
+        nqueries > EA_FORWARD_FIELD_QUERY_LIMIT && return false
+        # EA does not model the length of a GenericMemory as a stored field.
+        # Still count these queries toward the limit in mixed methods.
+        if !actionable
+            actionable = !(is_known_call(stmt, getfield, ir) &&
+                try_compute_field(ir, stmt.args[3]) === :length &&
+                argument_datatypename(argextype_widened(stmt.args[2], ir)) === typename(GenericMemory))
+        end
+    end
+    return actionable
+end
+
+function ea_forwarded_load_value(eresult::EscapeAnalysis.EscapeResult, idx::Int)
+    haskey(eresult.ssamemoryinfo, idx) || return nothing
+    memoryinfo = eresult.ssamemoryinfo[idx]
+    memoryinfo isa EscapeAnalysis.ConflictedMemory && return nothing
+    memoryinfo isa EscapeAnalysis.UnknownMemory && return nothing
+    memoryinfo isa EscapeAnalysis.UninitializedMemory && return nothing
+    return Const(memoryinfo)
+end
+
+function ea_forwarded_load_replacement(@nospecialize(val))
+    val isa SSAValue && return val
+    val isa Argument && return val
+    # These are already IR operands. A global load cannot be moved to the
+    # point of use, and quoting it would turn the load into a literal.
+    val isa QuoteNode && return val
+    val isa Union{GlobalRef,Core.BindingPartition,Expr} && return nothing
+    is_inlineable_constant(val) && return quoted(val)
+    return nothing
+end
+
+function ea_value_dominates_load(ir::IRCode, lazydomtree::LazyDomtree, idx::Int, @nospecialize(val))
+    val isa SSAValue || return true
+    1 ≤ val.id ≤ length(ir.stmts) || return false
+    val.id == idx && return false
+    valbb = block_for_inst(ir.cfg, val.id)
+    idxbb = block_for_inst(ir.cfg, idx)
+    return valbb == idxbb ? val.id < idx : dominates(get!(lazydomtree), valbb, idxbb)
+end
+
+ea_no_escape_cache(@nospecialize(_)) = false
+
+# Only consider abstract slots that actually store pointers. In particular,
+# a non-concrete union may still have inline storage.
+function ea_boxed_field(ir::IRCode, stmt::Expr)
+    typ = argextype_widened(stmt.args[2], ir)
+    typ isa DataType && isconcretetype(typ) && ismutabletype(typ) || return false
+    typ.layout != C_NULL && typ.name.atomicfields == C_NULL || return false
+    field = try_compute_fieldidx_stmt(ir, stmt, typ)
+    field === nothing && return false
+    return ea_boxed_slot(typ, field)
+end
+
+function ea_boxed_slot(@nospecialize(typ), field::Int)
+    return isabstracttype(fieldtype(typ, field)) && DataTypeFieldDesc(typ)[field].isptr
+end
+
+function ea_returned_tuple(ir::IRCode, pc::Int, idx::Int, stmt::Expr, @nospecialize(slot_type = Any))
+    pc < length(ir.stmts) || return false
+    ret = ir[SSAValue(pc+1)][:stmt]
+    ret isa ReturnNode && isdefined(ret, :val) && ret.val === SSAValue(pc) || return false
+    typ = argextype_widened(SSAValue(pc), ir)
+    typ isa DataType && typ <: Tuple && !isconcretetype(typ) || return false
+    found = false
+    for i = 2:length(stmt.args)
+        stmt.args[i] === SSAValue(idx) || continue
+        try_compute_fieldidx(typ, i-1) === nothing && return false
+        fieldtype(typ, i-1) === slot_type || return false
+        found = true
+    end
+    return found
+end
+
+const EA_TWO_BOXED_USES = -2
+const EA_KEEP_BOX = -3
+
+# A second appearance alone is insufficient. Both uses need to consume
+# a box. Exclude identity tests, type assertions and intrinsic calls.
+function ea_box_consumer(ir::IRCode, idx::Int, pc::Int)
+    idx < pc <= length(ir.stmts) || return false
+    stmt = ir[SSAValue(pc)][:stmt]
+    isexpr(stmt, :call) || return false
+    args = stmt.args
+    args[1] === SSAValue(idx) && return false
+    f = _global_call_singleton(args[1], ir)
+    if f === setfield!
+        4 <= length(args) <= 5 && args[4] === SSAValue(idx) || return false
+        # Resolve literal symbols directly, without constructing a Const.
+        length(args) == 5 && _global_call_singleton(args[5], ir) !== :not_atomic && return false
+        return ea_boxed_field(ir, stmt)
+    elseif f === tuple
+        return ea_returned_tuple(ir, pc, idx, stmt)
+    end
+    return length(args) == 3 && f !== nothing && !(f isa Union{Builtin,IntrinsicFunction})
+end
+
+# canonicalize_typeassert! emits an assertion and a PiNode of the same value.
+# Keep the load if the refined value is itself returned alongside an unresolved
+# read of the same field. Leave the assertion and refinement in place.
+function ea_asserted_tuple(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, pc::Int, pi::PiNode)
+    idx < pc-1 || return false
+    check = ir[SSAValue(pc-1)][:stmt]
+    is_known_call(check, typeassert, ir) || return false
+    length(check.args) == 3 && check.args[2] === SSAValue(idx) || return false
+    tuple_pc = last(ir.cfg.blocks[block_for_inst(ir.cfg, idx)].stmts) - 1
+    pc < tuple_pc || return false
+    use = ir[SSAValue(tuple_pc)][:stmt]
+    is_known_call(use, tuple, ir) || return false
+    ea_returned_tuple(ir, tuple_pc, pc, use, pi.typ) || return false
+    load = ir[SSAValue(idx)][:stmt]
+    is_known_call(load, getfield, ir) || return false
+    return ea_tuple_has_peer(ir, eresult, load, use)
+end
+
+# A boxed use in the defining block already pays for the box on every
+# path. Otherwise look for a pair of uses guarded by the same branch.
+function ea_boxed_uses(ir::IRCode, idx::Int, first_use::Int, pc::Int)
+    blocks = ir.cfg.blocks
+    first_use <= last(blocks[block_for_inst(ir.cfg, idx)].stmts) && return EA_KEEP_BOX
+    bb = blocks[block_for_inst(ir.cfg, first_use)]
+    if pc <= last(bb.stmts) && length(bb.preds) == 1 && bb.preds[1] != 0
+        term = last(blocks[bb.preds[1]].stmts)
+        ir[SSAValue(term)][:stmt] isa GotoIfNot && return length(ir.stmts) + first_use
+    end
+    return EA_TWO_BOXED_USES
+end
+
+# After complete and the last mutable SROA rewrite the compactor's counts
+# are dead and may be stale. Reuse the storage and recount current users.
+# Entries in 1:n identify one user, 0 means unused and -1 ignores a slot.
+# For a pair in one conditional successor remember n + first_use. Preserve
+# the existing box for exactly two uses. On any further use, record the pair
+# below EA_KEEP_BOX. Scalar uses and other paths can still use the scalar.
+function ea_load_users(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, first_load::Int,
+                       scratch::Union{Nothing,Vector{Int}}=nothing)
+    n = length(ir.stmts)
+    users = scratch === nothing ? fill(-1, n) : fill!(resize!(scratch, n), -1)
+    users[first_load] = 0
+    for (idx, val) in eresult.ssamemoryinfo
+        first_load < idx <= n && val isa Union{Argument,SSAValue} || continue
+        typ = ir[SSAValue(idx)][:type]
+        typ isa DataType && isabstracttype(typ) && (users[idx] = 0)
+    end
+    # Include loop phis before the load and pending uses of main-stream values.
+    for pc = 1:(n + length(ir.new_nodes))
+        stmt = ir[SSAValue(pc)][:stmt]
+        for ref in userefs(stmt)
+            val = ref[]
+            val isa SSAValue && first_load <= val.id <= n || continue
+            idx = val.id
+            user = users[idx]
+            user == -1 && continue
+            if pc > n
+                users[idx] = -1
+            elseif user == 0
+                users[idx] = pc
+            elseif user <= EA_KEEP_BOX
+                continue
+            elseif user > n
+                users[idx] = EA_KEEP_BOX - (user - n)
+            elseif user == pc-1 && stmt isa PiNode && ea_asserted_tuple(ir, eresult, idx, pc, stmt)
+                users[idx] = EA_KEEP_BOX
+            elseif user > 0 && ea_box_consumer(ir, idx, user) && ea_box_consumer(ir, idx, pc)
+                users[idx] = ea_boxed_uses(ir, idx, user, pc)
+            else
+                users[idx] = -1
+            end
+        end
+    end
+    return users
+end
+
+# Alias information is only a profitability hint here. A positive result
+# keeps the original load and never licenses a new substitution.
+function ea_same_boxed_field(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, a::Expr, b::Expr)
+    x, y = a.args[2], b.args[2]
+    x isa SSAValue && y isa SSAValue || return false
+    typ = argextype_widened(x, ir)
+    typ isa DataType && isconcretetype(typ) && typ.layout != C_NULL || return false
+    typ === argextype_widened(y, ir) || return false
+    field = try_compute_fieldidx_stmt(ir, a, typ)
+    field === nothing && return false
+    field === try_compute_fieldidx_stmt(ir, b, typ) || return false
+    return ea_boxed_slot(typ, field) && EscapeAnalysis.isaliased(eresult, x, y)
+end
+
+function ea_unresolved_peer(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, load::Expr, @nospecialize(other))
+    other isa SSAValue && ir[other][:type] === Any || return false
+    info = get(eresult.ssamemoryinfo, other.id, nothing)
+    info isa Union{EscapeAnalysis.ConflictedMemory,EscapeAnalysis.UnknownMemory} || return false
+    other_load = ir[other][:stmt]
+    is_known_call(other_load, getfield, ir) || return false
+    valid_field_query_options(ir, other_load, true) || return false
+    return ea_same_boxed_field(ir, eresult, load, other_load)
+end
+
+function ea_tuple_has_peer(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, load::Expr, use::Expr)
+    for j = 2:length(use.args)
+        ea_unresolved_peer(ir, eresult, load, use.args[j]) && return true
+    end
+    return false
+end
+
+function ea_would_rebox(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, user::Int,
+                        no_pending::Bool=isempty(ir.new_nodes))
+    load = ir[SSAValue(idx)][:stmt]::Expr
+    if user == EA_KEEP_BOX || user == EA_TWO_BOXED_USES || user > length(ir.stmts)
+        return no_pending && ea_boxed_field(ir, load)
+    end
+    user > idx || return false
+    use = ir[SSAValue(user)][:stmt]
+    isexpr(use, :call) || return false
+    args = use.args
+    if is_known_call(use, tuple, ir)
+        ea_returned_tuple(ir, user, idx, use) || return false
+        return ea_tuple_has_peer(ir, eresult, load, use)
+    end
+    no_pending || return false
+    user <= last(ir.cfg.blocks[block_for_inst(ir.cfg, idx)].stmts) || return false
+    if is_known_call(use, setfield!, ir)
+        return ea_box_consumer(ir, idx, user) && ea_same_boxed_field(ir, eresult, load, use)
+    end
+    length(args) == 3 || return false
+    args[2] === SSAValue(idx) || args[3] === SSAValue(idx) || return false
+    other = args[2] === SSAValue(idx) ? args[3] : args[2]
+    _global_call_singleton(args[1], ir) isa Union{Builtin,IntrinsicFunction} && return false
+    return ea_unresolved_peer(ir, eresult, load, other)
+end
+
+# A returned or published owner can keep the original box available, as can
+# a later unresolved read of the same field. A possible throw alone tells
+# us nothing about whether the owner survives on the normal path.
+function ea_live_box(ir::IRCode, eresult::EscapeAnalysis.EscapeResult, idx::Int, load::Expr)
+    owner = eresult[load.args[2]]
+    owner === nothing && return false
+    (EscapeAnalysis.has_arg_escape(owner) || EscapeAnalysis.has_return_escape(owner)) && return true
+    live = owner.Liveness
+    if live isa EscapeAnalysis.PCLiveness
+        for pc in live.pcs
+            idx < pc <= length(ir.stmts) || continue
+            ea_unresolved_peer(ir, eresult, load, SSAValue(pc)) && return true
+        end
+    end
+    return false
+end
+
+# A loop-invariant load guarded by an invariant Bool can share one box
+# across iterations. Only do this for a single entry and backedge, with
+# both loop entry and the use block on the true edges of their branches.
+function ea_loop_box!(ir::IRCode, lazydomtree::LazyDomtree, value::SSAValue,
+                      header::Int, usebb::Int, @nospecialize(typ))
+    blocks = ir.cfg.blocks
+    preds = blocks[header].preds
+    length(preds) == 2 && header + 1 == usebb || return nothing
+    guard = ir[SSAValue(last(blocks[header].stmts))][:stmt]::GotoIfNot
+    guard.dest != usebb && guard.cond isa Argument || return nothing
+    argextype_widened(guard.cond, ir) === Bool || return nothing
+    entry = header - 1
+    entry > 0 || return nothing
+    back = preds[1] == entry ? preds[2] : preds[2] == entry ? preds[1] : 0
+    back > 0 || return nothing
+    pos = last(blocks[entry].stmts)
+    branch = ir[SSAValue(pos)][:stmt]
+    branch isa GotoIfNot && branch.dest != header || return nothing
+    branch.cond isa Union{Argument,SSAValue} && argextype_widened(branch.cond, ir) === Bool || return nothing
+    ea_value_dominates_load(ir, lazydomtree, pos, value) || return nothing
+    domtree = get!(lazydomtree)
+    dominates(domtree, entry, header) && dominates(domtree, header, back) || return nothing
+    # Keep the conditional value unboxed until the selection. Neither a
+    # zero-trip loop nor a skipped body should allocate the payload.
+    enabled = insert_node!(ir, pos, NewInstruction(Expr(:call, and_int, branch.cond, guard.cond), Bool))
+    choice = Expr(:call, Core.ifelse, enabled, value, nothing)
+    selected = insert_node!(ir, pos, NewInstruction(choice, Union{Nothing,typ}))
+    return pos, selected
+end
+
+# A forwarded scalar would be boxed separately at each dynamic call. An
+# immutable aggregate with one pointer field gives codegen a single boxed
+# value without allocating the aggregate. Use the forwarded snapshot here:
+# rereading the original mutable field after the branch could see a new value.
+function ea_share_box!(ir::IRCode, lazydomtree::LazyDomtree, idx::Int, first_use::Int, @nospecialize(typ))
+    value = SSAValue(idx)
+    usebb = block_for_inst(ir.cfg, first_use)
+    bb = ir.cfg.blocks[usebb]
+    pred = bb.preds[1]
+    pos, payload = first_use, value
+    if pred != block_for_inst(ir.cfg, idx)
+        site = ea_loop_box!(ir, lazydomtree, value, pred, usebb, typ)
+        site === nothing && return nothing
+        pos, payload = site
+    end
+    T = NamedTuple{(:value,),Tuple{Any}}
+    # The immutable wrapper is fully initialized and the field index is valid.
+    new = NewInstruction(Expr(:new, T, payload), T)
+    wrapper = insert_node!(ir, pos, add_flag(new, IR_FLAGS_REMOVABLE | IR_FLAG_NOUB))
+    read = NewInstruction(Expr(:call, getfield, wrapper, 1), payload === value ? ir[value][:type] : Any)
+    boxed = insert_node!(ir, pos, add_flag(read, IR_FLAGS_REMOVABLE | IR_FLAG_CONSISTENT))
+    for pc = first_use:last(bb.stmts)
+        stmt = ir[SSAValue(pc)][:stmt]
+        isexpr(stmt, :call) || continue
+        for i = 2:length(stmt.args)
+            stmt.args[i] === value || continue
+            ea_box_consumer(ir, idx, pc) || break
+            stmt.args[i] = boxed
+        end
+    end
+    return nothing
+end
+
+function ea_forward_field_queries(ir::IRCode, inlining::Union{Nothing,InliningState},
+                                  scratch::Union{Nothing,Vector{Int}}=nothing,
+                                  lazydomtree::LazyDomtree=LazyDomtree(ir))
+    has_ea_forwardable_field_query(ir) || return ir
+    get_escape_cache′ = inlining === nothing ? ea_no_escape_cache : get_escape_cache(inlining.interp)
+    eresult = EscapeAnalysis.analyze_escapes(ir, length(ir.argtypes), get_escape_cache′)
+    isempty(eresult.ssamemoryinfo) && return ir
+    users = nothing
+    # Only pre-existing pending uses can invalidate the original use counts.
+    no_pending = isempty(ir.new_nodes)
+    for idx = 1:length(ir.stmts)
+        inst = ir[SSAValue(idx)]
+        stmt = inst[:stmt]
+        stmt isa Expr || continue
+        is_ea_forwardable_field_query(ir, stmt) || continue
+        loadval = ea_forwarded_load_value(eresult, idx)
+        loadval === nothing && continue
+        val = loadval.val
+        ea_value_dominates_load(ir, lazydomtree, idx, val) || continue
+        replacement = ea_forwarded_load_replacement(val)
+        replacement === nothing && continue
+        replacement_type = argextype(replacement, ir)
+        if inst[:type] isa DataType && isabstracttype(inst[:type]) &&
+                replacement isa Union{Argument,SSAValue} && is_known_call(stmt, getfield, ir)
+            typ = widenconst(replacement_type)
+            if isbitstype(typ) && sizeof(typ) > 1
+                users === nothing && (users = ea_load_users(ir, eresult, idx, scratch))
+                user = users[idx]
+                ea_would_rebox(ir, eresult, idx, user, no_pending) && continue
+                if user < EA_KEEP_BOX && ea_boxed_field(ir, stmt)
+                    ea_live_box(ir, eresult, idx, stmt) && continue
+                    ea_share_box!(ir, lazydomtree, idx, EA_KEEP_BOX - user, typ)
+                end
+            end
+        end
+        narrowed = narrow_forwarded_value(replacement, replacement_type, inst[:type])
+        if narrowed === nothing
+            inst[:stmt] = replacement
+        else
+            inst[:stmt], inst[:type] = narrowed
+        end
+        add_flag!(inst, IR_FLAG_REFINED)
+    end
+    return ir
+end
+
 function find_curblock(domtree::DomTree, allblocks::BitSet, curblock::Int)
     # TODO: This can be much faster by looking at current level and only
     # searching for those blocks in a sorted order
@@ -1389,21 +1787,9 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             if length(stmt.args) == 5
                 field_ordering = argextype(stmt.args[5], compact)
             end
-        elseif f === getfield
-            3 <= length(stmt.args) <= 5 || continue
-            if length(stmt.args) == 5
-                field_ordering = argextype(stmt.args[5], compact)
-            elseif length(stmt.args) == 4
-                field_ordering = argextype(stmt.args[4], compact)
-                widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
-            end
-        elseif f === isdefined
-            3 <= length(stmt.args) <= 4 || continue
-            is_isdefined = true
-            if length(stmt.args) == 4
-                field_ordering = argextype(stmt.args[4], compact)
-                widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
-            end
+        elseif f === getfield || f === isdefined
+            valid_field_query_options(compact, stmt, f === getfield) || continue
+            is_isdefined = f === isdefined
         elseif f === Core.finalizer
             3 <= length(stmt.args) <= 5 || continue
             info = compact[SSAValue(idx)][:info]
@@ -1643,10 +2029,10 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             filter!(x -> ir[SSAValue(x.idx)][:stmt] !== nothing, defuse.uses)
         end
         sroa_mutables!(ir, defuses, used_ssas, lazydomtree, inlining)
-        return ir
+        return ea_forward_field_queries(ir, inlining, compact.used_ssas, lazydomtree)
     else
         simple_dce!(compact)
-        return complete(compact)
+        return ea_forward_field_queries(complete(compact), inlining, compact.used_ssas, lazydomtree)
     end
 end
 
@@ -1703,6 +2089,7 @@ function try_inline_finalizer!(ir::IRCode, argexprs::Vector{Any}, idx::Int,
 end
 
 is_nothrow(ir::IRCode, ssa::SSAValue) = has_flag(ir[ssa], IR_FLAG_NOTHROW)
+is_nothrow(ir::IRCode, id::Int) = is_nothrow(ir, SSAValue(id))
 
 function reachable_blocks(cfg::CFG, from_bb::Int, to_bb::Int)
     worklist = Int[from_bb]
@@ -1870,16 +2257,19 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
             finalizer_useidx = find_finalizer_useidx(defuse)
             if finalizer_useidx isa Int
                 nargs = length(ir.argtypes) # COMBAK this might need to be `Int(opt.src.nargs)`
-                estate = EscapeAnalysis.analyze_escapes(ir, nargs, 𝕃ₒ, get_escape_cache(inlining.interp))
+                eresult = EscapeAnalysis.analyze_escapes(ir, nargs, get_escape_cache(inlining.interp))
                 # disable finalizer inlining when this allocation is aliased to somewhere,
                 # mostly likely to edges of `PhiNode`
-                hasaliases = EscapeAnalysis.getaliases(SSAValue(defidx), estate) !== nothing
-                einfo = estate[SSAValue(defidx)]
-                if !hasaliases && EscapeAnalysis.has_no_escape(einfo)
+                hasaliases = EscapeAnalysis.getaliases(eresult, SSAValue(defidx)) !== nothing
+                einfo = eresult[SSAValue(defidx)]
+                if !hasaliases && einfo !== nothing && EscapeAnalysis.has_no_escape(einfo)
                     already = BitSet(use.idx for use in defuse.uses)
-                    for idx = einfo.Liveness
-                        if idx ∉ already
-                            push!(defuse.uses, SSAUse(:EALiveness, idx))
+                    Liveness = einfo.Liveness
+                    if Liveness isa EscapeAnalysis.PCLiveness
+                        for idx = Liveness.pcs
+                            if idx ∉ already
+                                push!(defuse.uses, SSAUse(:EALiveness, idx))
+                            end
                         end
                     end
                     finalizer_idx = defuse.uses[finalizer_useidx].idx

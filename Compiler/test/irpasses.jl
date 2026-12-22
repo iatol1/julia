@@ -243,7 +243,6 @@ end
 
 # aliased load forwarding
 # -----------------------
-# TODO fix broken examples with EscapeAnalysis
 
 # OK: immutable(immutable(...)) case
 let src = code_typed1((Any,Any,Any)) do x, y, z
@@ -307,16 +306,327 @@ let # this is a simple end to end test case, which demonstrates allocation elimi
     # compiled code for `simple_sroa`, otherwise everything can be folded even without SROA
     @test @allocated(simple_sroa(s)) == 0
 end
-let # FIXME: some nested example
+let # nested mutable fields handled by EA-backed field forwarding
     src = code_typed1((Int,)) do x
         Ref(Ref(x))[][]
     end
-    @test_broken is_scalar_replaced(src)
+    @test is_scalar_replaced(src)
 
     src = code_typed1((Int,)) do x
         Ref(Ref(Ref(Ref(Ref(Ref(Ref(Ref(Ref(Ref((x)))))))))))[][][][][][][][][][]
     end
-    @test_broken is_scalar_replaced(src)
+    @test is_scalar_replaced(src)
+end
+
+# Keep a reusable box for a same-field write or a call with a conflicting load.
+# A second use or a builtin consumer is not sufficient to suppress forwarding.
+let
+    function keep_box(op, twice=false)
+        ref = Base.RefValue{Any}
+        code = Any[Expr(:new, ref, Argument(1)), SSAValue(1),
+                   Expr(:call, getfield, SSAValue(2), QuoteNode(:x)),
+                   Expr(:call, setfield!, SSAValue(1), 1, Argument(2)),
+                   Expr(:call, getfield, SSAValue(1), 1),
+                   Expr(:call, op, SSAValue(3), twice ? SSAValue(3) : SSAValue(5)),
+                   ReturnNode(SSAValue(6))]
+        ir = make_ircode(code; slottypes=Any[Int, Int, Core.Const(:not_atomic), Symbol],
+                         ssavaluetypes=Any[ref, ref, Any, Int, Any, Any, Any])
+        result = Compiler.EscapeAnalysis.analyze_escapes(ir, length(ir.argtypes), Compiler.ea_no_escape_cache)
+        @test result.ssamemoryinfo[5] isa Compiler.EscapeAnalysis.ConflictedMemory
+        scratch = fill(123, length(ir.stmts) + 3)
+        users = Compiler.ea_load_users(ir, result, 3, scratch)
+        @test users === scratch
+        @test users == Compiler.ea_load_users(ir, result, 3)
+        user = users[3]
+        @test user == (twice ? (op === (+) ? Compiler.EA_KEEP_BOX : -1) : 6)
+        @test users[5] == -1
+        @test Compiler.ea_would_rebox(ir, result, 3, user) == (op === (+))
+        ir[SSAValue(6)][:stmt] = Expr(:call, QuoteNode(setfield!), SSAValue(1), 1, SSAValue(3))
+        @test Compiler.ea_would_rebox(ir, result, 3, 6)
+        push!(ir[SSAValue(6)][:stmt].args, QuoteNode(:not_atomic))
+        @test Compiler.ea_would_rebox(ir, result, 3, 6)
+        @test Compiler.ea_box_consumer(ir, 3, 6)
+        @test (@allocated Compiler.ea_box_consumer(ir, 3, 6)) == 0
+        ir[SSAValue(6)][:stmt].args[5] = Argument(3)
+        @test Compiler.ea_would_rebox(ir, result, 3, 6)
+        ir[SSAValue(6)][:stmt].args[5] = Argument(4)
+        @test !Compiler.ea_would_rebox(ir, result, 3, 6)
+        ir[SSAValue(6)][:stmt].args[5] = QuoteNode(:release)
+        @test !Compiler.ea_would_rebox(ir, result, 3, 6)
+    end
+    keep_box(+)
+    keep_box(+, true)
+    keep_box(===)
+    keep_box(===, true)
+end
+
+# Additional uses must not discard a box needed twice in the defining block.
+let
+    src = code_typed1((Int,)) do x
+        v = Ref(Ref{Any}(x))[][]
+        return 2v + 3v + 4v
+    end
+    @test count(iscall((src, getfield)), src.code) == 1
+    src = code_typed1((Int,)) do x
+        v = Ref(Ref{Any}(x))[][]
+        return 2v + 3v, v === x
+    end
+    @test count(iscall((src, getfield)), src.code) == 1
+    src = code_typed1((Int,)) do x
+        v = Ref(Ref{Any}(x))[][]
+        return 2(v::Int) + 3(v::Int) + 4(v::Int)
+    end
+    @test is_scalar_replaced(src)
+end
+
+# Share a box only on the path that needs it. Mutually exclusive calls
+# must not cause an eager box on the path that skips all of them.
+let
+    src = code_typed1((Int, Bool)) do x, b
+        v = Ref(Ref{Any}(x))[][]
+        return b ? (2v + 3v + 4v)::Int : 0
+    end
+    branch = only(findall(x -> x isa GotoIfNot, src.code))
+    holder = only(findall(isnew, src.code))
+    load = only(findall(iscall((src, getfield)), src.code))
+    calls = findall(iscall((src, *)), src.code)
+    @test length(calls) == 3
+    @test branch < holder < load < first(calls) <= last(calls) < src.code[branch].dest
+    @test !ismutabletype(src.ssavaluetypes[holder])
+    @test src.code[load].args[2] === SSAValue(holder)
+    @test all(i -> src.code[i].args[3] === SSAValue(load), calls)
+    src = code_typed1((Int, Bool, Base.RefValue{Base.RefValue{Any}})) do x, b, dst
+        a = Ref(Ref{Any}(x))[]
+        v = a[]
+        dst[] = a
+        return b ? (2v + 3v)::Int : 0
+    end
+    @test only(findall(iscall((src, getfield)), src.code)) < only(findall(x -> x isa GotoIfNot, src.code))
+    src = code_typed1((Int, Int)) do x, i
+        v = Ref(Ref{Any}(x))[][]
+        i == 1 && return (2v)::Int
+        i == 2 && return (3v)::Int
+        i == 3 && return (4v)::Int
+        return 0
+    end
+    @test is_scalar_replaced(src)
+end
+
+# Scalar consumers can still use the forwarded value. If a write through
+# an alias keeps the original box live, share the pre-write snapshot.
+let
+    src = code_typed1((Int, Bool)) do x, b
+        v = Ref(Ref{Any}(x))[][]
+        return b ? (2v + 3v + 4(v::Int))::Int : 0
+    end
+    load = only(findall(iscall((src, getfield)), src.code))
+    @test only(findall(x -> x isa GotoIfNot, src.code)) < load
+    @test count(x -> iscall((src, *), x) && x.args[3] === SSAValue(load), src.code) == 2
+    @test any(x -> iscall((src, Core.Intrinsics.mul_int), x) && x.args[3] === Argument(2), src.code)
+    src = code_typed1((Int, Bool)) do x, b
+        r = Ref{Any}(x)
+        a = Ref(r)[]
+        v = a[]
+        r[] = x + 1
+        return b ? (2v + 3v + 4v)::Int + (a[]::Int) : (a[]::Int)
+    end
+    old = findfirst(iscall((src, getfield)), src.code)
+    @test old < only(findall(iscall((src, setfield!)), src.code))
+    @test count(x -> iscall((src, *), x) && x.args[3] === SSAValue(old), src.code) == 3
+end
+
+# An invariant box belongs before the loop, guarded by both loop entry
+# and the body condition. An iteration-dependent box stays in the body.
+let
+    function invariant(x, b, n)
+        v = Ref(Ref{Any}(x))[][]
+        z = 0
+        for i in 1:n
+            b && (z += (2v + 3v + 4v)::Int)
+        end
+        return z
+    end
+    function varying(x, b, n)
+        z = 0
+        for i in 1:n
+            v = Ref(Ref{Any}(x+i))[][]
+            b && (z += (2v + 3v + 4v)::Int)
+        end
+        return z
+    end
+    for f in (invariant, varying)
+        src = code_typed1(f, (Int, Bool, Int))
+        guard = only(findall(x -> x isa GotoIfNot && x.cond === Argument(3), src.code))
+        load = only(findall(iscall((src, getfield)), src.code))
+        @test count(x -> iscall((src, *), x) && x.args[3] === SSAValue(load), src.code) == 3
+        if f === invariant
+            select = only(findall(iscall((src, Core.ifelse)), src.code))
+            @test select < load < guard
+            @test src.ssavaluetypes[select] === Union{Int,Nothing}
+        else
+            @test guard < load
+        end
+        @test f(10000, false, 3) == f(10000, true, 0) == 0
+        @test f(10000, true, 3) == 9 * (30000 + (f === invariant ? 0 : 6))
+        @test f(10000, 1, 0) == 0
+        @test_throws TypeError f(10000, 1, 1)
+    end
+end
+
+# The asserted value and a conflicting load share a returned, boxed tuple.
+let
+    src = code_typed1((Int,)) do x
+        r = Ref(Ref{Any}(x))
+        v = r[][]
+        r[][] = x + 1
+        return (v::Int), r[][]
+    end
+    @test count(iscall((src, getfield)), src.code) == 2
+    @test count(iscall((src, typeassert)), src.code) == 1
+    src = code_typed1((Int,)) do x
+        r = Ref(Ref{Any}(x))
+        v = r[][]
+        r[][] = x + 1
+        return (v::Int) + 1, r[][]
+    end
+    @test count(iscall((src, getfield)), src.code) == 1
+end
+
+# Keep users of widely separated loads distinct.
+let
+    ref = Base.RefValue{Any}
+    code = Any[Expr(:new, ref, Argument(1)), Expr(:call, getfield, SSAValue(1), 1)]
+    append!(code, fill(nothing, 63))
+    push!(code, Expr(:call, getfield, SSAValue(1), 1),
+          Expr(:call, ===, SSAValue(2), SSAValue(2)),
+          Expr(:call, setfield!, SSAValue(1), 1, SSAValue(66)),
+          ReturnNode(SSAValue(1)))
+    types = Any[ref, Any, fill(Nothing, 63)..., Any, Bool, Any, ref]
+    ir = make_ircode(code; slottypes=Any[Int], ssavaluetypes=types)
+    result = Compiler.EscapeAnalysis.analyze_escapes(ir, 1, Compiler.ea_no_escape_cache)
+    users = Compiler.ea_load_users(ir, result, 2)
+    @test length(users) == length(code)
+    @test users[2] == -1
+    @test users[66] == 68
+    lazydomtree = Compiler.LazyDomtree(ir)
+    Compiler.ea_forward_field_queries(ir, nothing, nothing, lazydomtree)
+    @test !isdefined(lazydomtree, :domtree)
+    @test ir[SSAValue(2)][:stmt] === Argument(1)
+    @test Compiler.is_known_call(ir[SSAValue(66)][:stmt], getfield, ir)
+end
+
+# An abstract field can keep a boxed integer. A concrete field or an inline
+# union cannot reuse such a box. Inspect the full forwarding decision.
+let
+    function keep_abstract(T)
+        ref = Base.RefValue{T}
+        code = Any[Expr(:new, ref, Argument(1)),
+                   Expr(:call, getfield, SSAValue(1), 1),
+                   Expr(:call, setfield!, SSAValue(1), 1, SSAValue(2)),
+                   ReturnNode(SSAValue(1))]
+        ir = make_ircode(code; slottypes=Any[Int], ssavaluetypes=Any[ref, T, T, ref])
+        Compiler.ea_forward_field_queries(ir, nothing)
+        return Compiler.is_known_call(ir[SSAValue(2)][:stmt], getfield, ir)
+    end
+    @test keep_abstract(Number)
+    @test !keep_abstract(Int)
+    @test !keep_abstract(Union{Int,Nothing})
+end
+
+# Field forwarding must preserve argument validation, even for a known field.
+let
+    function candidate(f, opts...)
+        code = Any[Expr(:call, identity, Argument(1)),
+                   Expr(:call, f, SSAValue(1), QuoteNode(:x), opts...),
+                   ReturnNode(SSAValue(2))]
+        ir = make_ircode(code; slottypes=Any[Base.RefValue{Any}],
+                         ssavaluetypes=Any[Base.RefValue{Any}, Any, Any])
+        return Compiler.has_ea_forwardable_field_query(ir)
+    end
+    order = QuoteNode(:not_atomic)
+    @test candidate(getfield, true)
+    @test candidate(getfield, order)
+    @test candidate(getfield, order, false)
+    @test candidate(isdefined, order)
+    @test !candidate(getfield, true, order)
+    @test !candidate(getfield, order, 1)
+    @test !candidate(getfield, QuoteNode(:acquire), true)
+    @test !candidate(isdefined, true)
+    @test !candidate(isdefined, order, true)
+end
+
+# Memory length reads alone should skip EA but still count toward the query limit.
+let
+    function needs_ea(nlengths, mixed)
+        code = Any[Expr(:call, identity, Argument(1)), Expr(:call, identity, Argument(2))]
+        types = Any[Memory{Int}, Base.RefValue{Int}]
+        for _ in 1:nlengths
+            push!(code, Expr(:call, getfield, SSAValue(1), QuoteNode(:length)))
+            push!(types, Int)
+        end
+        if mixed
+            push!(code, Expr(:call, getfield, SSAValue(2), QuoteNode(:x)))
+            push!(types, Int)
+        end
+        push!(code, ReturnNode(nothing))
+        push!(types, Any)
+        ir = make_ircode(code; slottypes=Any[Memory{Int}, Base.RefValue{Int}], ssavaluetypes=types)
+        return Compiler.has_ea_forwardable_field_query(ir)
+    end
+    limit = Compiler.EA_FORWARD_FIELD_QUERY_LIMIT
+    @test !needs_ea(1, false)
+    @test needs_ea(limit - 1, true)
+    @test !needs_ea(limit, true)
+end
+
+# Every possible input must contribute to EA's field facts, including literal
+# objects embedded in IR and mutable children reached through another field.
+const ea_literal = Ref(771)
+const ea_empty_literal = Ref{Any}()
+@eval begin
+    ea_phi(c, x) = (c ? Ref(x) : $ea_literal)[]
+    ea_select(c, x) = ifelse(!c, $ea_literal, Ref(x))[]
+    ea_wrap(c, x) = (c ? ImmutableRef(Ref(x)) : $(ImmutableRef(ea_literal)))[][]
+    ea_nested(c, x) = (c ? Ref(Ref(x)) : Ref($ea_literal))[][]
+    ea_initialized(c, x) = isdefined(ifelse(c, Ref{Any}(x), $ea_empty_literal), :x)
+    ea_undef(c, x) = (c ? Ref{Any}(x) : $ea_empty_literal)[]
+    function ea_store(c, x)
+        r = Ref(Ref(x))
+        c || (r[] = $ea_literal)
+        return r[][], r
+    end
+    function ea_catch(c, x)
+        r = $ea_literal
+        try
+            c && (r = Ref(x))
+            throw(nothing)
+        catch
+            return r[]
+        end
+    end
+end
+@noinline ea_choose(c, x, y) = c ? x : y
+@eval ea_indirect(c, x) = ea_choose(c, Ref(x), $ea_literal)[]
+@noinline ea_fresh(c, x) = c ? x : Ref(771)
+ea_returned(c, x) = ea_fresh(c, Ref(x))[]
+
+@testset "EA field forwarding across choices" begin
+    for y in (771, 1771)
+        ea_literal[] = y
+        for f in (ea_phi, ea_select, ea_wrap, ea_nested, ea_catch, ea_indirect)
+            @test Base.invokelatest(f, true, 1234) == 1234
+            @test Base.invokelatest(f, false, 1234) == y
+        end
+        value, outer = Base.invokelatest(ea_store, false, 1234)
+        @test outer[] === ea_literal
+        @test value == y
+    end
+    @test Base.invokelatest(ea_initialized, true, 1234)
+    @test !Base.invokelatest(ea_initialized, false, 1234)
+    @test Base.invokelatest(ea_undef, true, 1234) == 1234
+    @test_throws UndefRefError Base.invokelatest(ea_undef, false, 1234)
+    @test Base.invokelatest(ea_returned, false, 1234) == 771
+    @test Base.invokelatest(ea_returned, true, 1234) == 1234
 end
 
 # FIXME: immutable(mutable(...)) case
@@ -327,13 +637,13 @@ let src = code_typed1((Any,Any,Any)) do x, y, z
     end
     @test_broken !any(isnew, src.code)
 end
-# FIXME: mutable(mutable(...)) case
+# mutable(mutable(...)) case
 let src = code_typed1((Any,Any,Any)) do x, y, z
         xyz = MutableXYZ(x, y, z)
         outer = MutableOuter(xyz, xyz, xyz)
         outer.x.x, outer.y.y, outer.z.z
     end
-    @test_broken !any(isnew, src.code)
+    @test !any(isnew, src.code)
 end
 
 let # should work with constant globals
@@ -476,6 +786,36 @@ let src = code_typed1((Bool, Any,)) do cnd, a
     @test count(isnew, src.code) == 1
     @test count(iscall((src, setfield!)), src.code) == 1
 end
+
+let # nested mutable fields handled by EA-backed `isdefined` forwarding
+    src = code_typed1() do
+        r = Ref(Ref{String}())
+        return isdefined(r[], :x)
+    end
+    @test count(iscall((src, isdefined)), src.code) == 0
+    @test only(x for x in src.code if x isa ReturnNode).val === false
+
+    src = code_typed1((String,)) do s
+        inner = Ref{String}()
+        inner[] = s
+        r = Ref(inner)
+        return isdefined(r[], :x)
+    end
+    @test count(iscall((src, isdefined)), src.code) == 0
+    @test only(x for x in src.code if x isa ReturnNode).val === true
+end
+
+# The first iteration sees an uninitialized field, subsequent iterations see a value.
+function count_defined_fields(n)
+    r = Ref(Ref{Any}())
+    count = 0
+    for i in 1:n
+        count += isdefined(r[], :x)
+        r[][] = i
+    end
+    return count
+end
+@test count_defined_fields(4) == 3
 
 callit(f, args...) = f(args...)
 function isdefined_elim()

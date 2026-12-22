@@ -37,14 +37,20 @@ end
     @test Compiler.isempty(bsbmp)
 end
 
-@testset "IntDisjointSet" begin
-    IntDisjointSet = Compiler.EscapeAnalysis.IntDisjointSet
-    s = IntDisjointSet{Int}(2)
-    @test push!(s) == 3
-    @test length(s) == 3
-    @test s.ngroups == 3
-    @test Compiler.EscapeAnalysis.find_root!(s, 3) == 3
-    @test_throws "the maximum number of elements in IntDisjointSet{Int8} is 127" push!(IntDisjointSet{Int8}(127))
+# Only roots store the sizes and members of non-singleton alias sets.
+@testset "EscapeAnalysis.AliasSet" begin
+    EA = Compiler.EscapeAnalysis
+    s = EA.AliasSet(5)
+    @test all(i -> EA.getaliasroot!(s, i) == (i, false), 1:5)
+    @test EA.getaliases(s, 5) === nothing
+    a = EA.union_alias_roots!(s, 1, 2)
+    b = EA.union_alias_roots!(s, 3, 4)
+    root = EA.union_alias_roots!(s, a, b)
+    @test EA.union_alias_roots!(s, 5, root) == root
+    @test all(i -> EA.find_alias_root!(s, i) == root, 1:5)
+    @test sort(EA.getaliases(s, 4)) == 1:5
+    @test s.sizes[root] == 5
+    @test all(i -> i == root || (s.sizes[i] == 0 && s.members[i] === nothing), 1:5)
 end
 
 @testset "basic heap functionality" begin
