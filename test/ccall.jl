@@ -1110,6 +1110,35 @@ let f = @cfunction(Base.last, String, (Tuple{Int,String},))
     @test ccall(f, Ref{String}, (Tuple{Int,String},), (1, "a string?")) === "a string?"
 end
 
+# issue #65903: `@cfunction` must root `Ref` arguments across safepoints via `julia.pointer_to_objref`
+mutable struct Box65903{T}; x::Int; end
+@noinline function cb65903(b::Box65903{T}, r::Base.RefValue{Any}, w::WeakRef) where T
+    r[] = nothing
+    GC.gc(true)
+    w.value === nothing && return :collected
+    return b.x
+end
+@noinline make_cptr65903(::Type{T}) where T =
+    @cfunction(cb65903, Any, (Ref{Box65903{T}}, Ref{Base.RefValue{Any}}, Ref{WeakRef}))
+@noinline make_arg65903(::Type{T}) where T =
+    (b = Box65903{T}(42); (Ref{Any}(b), pointer_from_objref(b), WeakRef(b)))
+@noinline function test65903(::Type{T}) where T
+    cptr = make_cptr65903(T)
+    r, p, w = make_arg65903(T)
+    return @ccall $cptr(p::Ptr{Cvoid}, r::Ref{Base.RefValue{Any}}, w::Ref{WeakRef})::Any
+end
+@test test65903(Int) === 42
+let ir = sprint(io -> code_llvm(io, make_cptr65903, (Type{Int},); raw=true, optimize=false, dump_module=true))
+    @test occursin("@julia.pointer_to_objref(", ir)
+end
+if cfunction_closure
+    @test test65903(Type{Type{Int}}) === 42
+    @noinline make_cptr65903_dyn(::Type{T}) where T = @cfunction(identity, Any, (Ref{T},))
+    let ir = sprint(io -> code_llvm(io, make_cptr65903_dyn, (Type,); raw=true, optimize=false, dump_module=true))
+        @test occursin("@julia.pointer_to_objref(", ir)
+    end
+end
+
 # issue 17219
 function ccall_reassigned_ptr(ptr::Ptr{Cvoid})
     ptr = Libdl.dlsym(Libdl.dlopen(libccalltest), "test_echo_p")
